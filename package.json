@@ -1,0 +1,21 @@
+{
+  "name": "@ciamcapital/polymarket",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "CIAM Capital — moteur d'ensembles complets sur Polymarket (YES + NO < 1,00).",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "enregistrer": "node src/enregistreur.ts",
+    "sonder:marche": "node sondes/sonde-btc5m.mjs",
+    "sonder:ensemble": "node sondes/sonde-ensemble-complet.mjs",
+    "sonder:volume": "node sondes/sonde-volume.mjs",
+    "verifier": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "typescript": "^5.7.2",
+    "@types/node": "^22.10.2"
+  }
+}

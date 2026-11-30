@@ -1,0 +1,14 @@
+# Les enregistrements bruts font ~15 Go/jour. Jamais au depot.
+donnees/
+*.jsonl
+
+# La cle privee est de l'argent liquide. Jamais au depot, jamais en clair ailleurs.
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+node_modules/
+dist/
+*.log

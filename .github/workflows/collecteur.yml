@@ -219,6 +219,17 @@ jobs:
             exit 1
           fi
 
+          # 🔴 TEMOIN D IDENTITE. Un 200 ne prouve pas qu on parle a NOTRE API :
+          # un autre service sur le meme port repondrait aussi, et le conteneur
+          # peut lancer le MAUVAIS programme — arrive le 01/12/2026, le service
+          # `api` heritait du CMD du collecteur faute de `command:` au compose.
+          if ! grep -q '"versionApi": 1' /tmp/api-sante.json; then
+            echo "::error::le 8090 repond, mais ce n est pas l API (versionApi absent)"
+            docker inspect ciam-api --format 'CMD lance : {{.Config.Cmd}}' || true
+            docker logs --tail 40 ciam-api || true
+            exit 1
+          fi
+
           # 🔴 Une route protegee DOIT refuser sans jeton. Si elle repond 200,
           # le solde du compte est lisible par quiconque atteint le port.
           code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/v1/etat)

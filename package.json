@@ -21,7 +21,8 @@
     "sonder:latence": "node sondes/sonde-latence.mjs",
     "etat": "node --env-file=.env src/etat.ts",
     "etat:une-fois": "node --env-file=.env src/etat.ts --une-fois",
-    "api": "node --env-file=.env src/api.ts"
+    "api": "node --env-file=.env src/api.ts",
+    "construire:dist": "node outils/construire-dist.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

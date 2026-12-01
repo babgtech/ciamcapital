@@ -17,3 +17,6 @@ dist/
 # Genere, jamais versionne.
 web/etat.json
 web/etat.json.tmp
+
+# Le dist est GENERE par outils/construire-dist.mjs : jamais versionne.
+dist/

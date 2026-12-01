@@ -69,6 +69,12 @@ services:
     depends_on:
       collecteur:
         condition: service_started
+    # 🔴 OBLIGATOIRE. Sans cette ligne le service herite du CMD de l image
+    # (`node src/collecteur.ts`) et lance un SECOND collecteur au lieu de
+    # l API. Arrive le 01/12/2026 : il s est ecrase en boucle sur EROFS parce
+    # que le volume est monte en lecture seule — ce qui l a rendu visible au
+    # lieu de le laisser ecrire par-dessus les fichiers du vrai collecteur.
+    command: ["node", "src/api.ts"]
     healthcheck:
       # /v1/sante rend 503 si l etat n a pas ete recalcule depuis 2 min.
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8090/v1/sante').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]

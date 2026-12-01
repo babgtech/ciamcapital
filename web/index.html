@@ -121,6 +121,32 @@
 
   footer { color: var(--discret); font-size: 12px; margin-top: 18px; }
   code { font: 12px var(--mono); color: var(--discret); }
+  footer button {
+    background: none; border: none; color: var(--bleu); cursor: pointer;
+    font: inherit; text-decoration: underline; padding: 0;
+  }
+
+  /* ---- la demande de jeton, seulement hors VPS */
+  .voile {
+    position: fixed; inset: 0; background: #0b0f14ee;
+    display: grid; place-items: center; padding: 20px; z-index: 10;
+  }
+  .voile[hidden] { display: none; }
+  .demande { max-width: 420px; width: 100%; }
+  .demande input {
+    width: 100%; padding: 10px 12px; margin-bottom: 10px;
+    background: var(--fond); color: var(--texte);
+    border: 1px solid var(--filet); border-radius: 8px;
+    font: 14px var(--mono);
+  }
+  .demande input:focus-visible { outline: 2px solid var(--bleu); outline-offset: 1px; }
+  .demande button {
+    width: 100%; padding: 10px; border-radius: 8px; cursor: pointer;
+    background: var(--bleu); color: #04121f; border: none;
+    font: 600 14px/1 system-ui, sans-serif;
+  }
+  .demande .note[hidden] { display: none; }
+  #erreurJeton { color: var(--rouge); }
   @media (max-width: 560px) { body { padding: 12px; } .porte .nom { min-width: 0; } }
 </style>
 </head>
@@ -196,11 +222,28 @@
   </section>
 
   <footer>
-    Lecture seule. Cette page n'affiche que <code>etat.json</code>, écrit côté serveur ;
-    aucune clé ne descend dans le navigateur. Rafraîchissement toutes les 10 s.
+    Lecture seule. Cette page n'affiche que ce que le backend lui donne ;
+    aucune clé de compte ne descend dans le navigateur. Rafraîchissement toutes les 10&nbsp;s.
+    <span id="piedJeton"></span>
   </footer>
 </div>
 
+<!-- Demande de jeton : affichee UNIQUEMENT quand la page est servie ailleurs
+     que par le VPS (Hostinger), ou le relais nginx n existe pas. -->
+<div class="voile" id="voile" hidden>
+  <form class="bloc demande" id="demande">
+    <h2>Accès</h2>
+    <p class="note" style="margin:0 0 12px">
+      Cette page est servie par Hostinger et interroge l'API de CIAM Capital.
+      Le jeton n'est pas dans le site&nbsp;: il est gardé dans ce navigateur seulement.
+    </p>
+    <input type="password" id="champJeton" placeholder="jeton de l'API" autocomplete="current-password" required>
+    <button type="submit">Entrer</button>
+    <p class="note" id="erreurJeton" hidden></p>
+  </form>
+</div>
+
+<script src="config.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const nf = (n, d = 2) => (n === null || n === undefined || Number.isNaN(Number(n)) ? '—' : Number(n).toLocaleString('fr-FR', { minimumFractionDigits: d, maximumFractionDigits: d }));
@@ -377,21 +420,74 @@ function rendre(e) {
   for (const x of en) { const li = document.createElement('li'); li.textContent = x; ue.append(li); }
 }
 
+// ---------------------------------------------------------------- l'accès
+//
+// 🔴 Le jeton n'est JAMAIS dans le build. Servie par le VPS, la page passe par
+// le relais nginx qui l'injecte côté serveur. Servie par Hostinger, c'est la
+// personne devant l'écran qui l'apporte, et il reste dans CE navigateur.
+const CFG = window.CIAM || { api: '', chemin: 'etat.json', jetonRequis: false };
+const CLEF = 'ciam.jeton';
+const litJeton = () => { try { return localStorage.getItem(CLEF) || ''; } catch { return ''; } };
+const ecritJeton = (v) => { try { v ? localStorage.setItem(CLEF, v) : localStorage.removeItem(CLEF); } catch { /* navigation privée */ } };
+
+function demanderJeton(message) {
+  $('voile').hidden = false;
+  const e = $('erreurJeton');
+  e.hidden = !message;
+  e.textContent = message || '';
+  $('champJeton').focus();
+}
+
+$('demande').addEventListener('submit', (ev) => {
+  ev.preventDefault();
+  const v = $('champJeton').value.trim();
+  if (!v) return;
+  ecritJeton(v);
+  $('champJeton').value = '';
+  $('voile').hidden = true;
+  relire();
+});
+
+function piedDePage() {
+  const p = $('piedJeton');
+  p.replaceChildren();
+  if (!CFG.jetonRequis) return;
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.textContent = 'Oublier le jeton de ce navigateur';
+  b.addEventListener('click', () => { ecritJeton(''); demanderJeton(''); });
+  p.append(' · ', b);
+}
+piedDePage();
+
 async function relire() {
+  if (CFG.jetonRequis && !litJeton()) { demanderJeton(''); return; }
   try {
-    // `cache: no-store` : sans lui le navigateur sert un etat perime et la page
+    const base = CFG.api ? CFG.api.replace(/\/+$/, '') + '/' : '';
+    // `cache: no-store` : sans lui le navigateur sert un état périmé et la page
     // mentirait en silence.
-    const r = await fetch('etat.json?' + Date.now(), { cache: 'no-store' });
-    if (!r.ok) throw new Error('etat.json → ' + r.status);
+    const opts = { cache: 'no-store', headers: {} };
+    // Le jeton part en EN-TÊTE, jamais en paramètre d'URL : une URL finit dans
+    // les journaux du serveur, ceux de Cloudflare, et l'historique.
+    if (CFG.jetonRequis) opts.headers['Authorization'] = 'Bearer ' + litJeton();
+    const r = await fetch(base + CFG.chemin + '?' + Date.now(), opts);
+    if (r.status === 401) {
+      ecritJeton('');
+      demanderJeton('Jeton refusé par l’API.');
+      return;
+    }
+    if (!r.ok) throw new Error(CFG.chemin + ' → ' + r.status);
     const corps = await r.json();
-    // L API enveloppe sa reponse : { horodatage, ageS, perime, donnees }.
-    // La page accepte les deux formes — enveloppee ou brute — pour rester la
-    // MEME page servie par le VPS et, demain, depuis Hostinger.
+    // L'API enveloppe sa réponse : { horodatage, ageS, perime, donnees }.
+    // La page accepte les deux formes — enveloppée ou brute — pour rester la
+    // MÊME page sur le VPS et sur Hostinger.
     rendre(corps && corps.donnees ? corps.donnees : corps);
   } catch (err) {
     const v = $('verdict');
     v.className = 'verdict ko';
     $('mot').textContent = 'ÉTAT ILLISIBLE';
+    // Une page qui n'atteint pas son backend doit le dire, pas rester figée sur
+    // les derniers chiffres comme s'ils étaient encore vrais.
     $('pourquoi').textContent = String(err && err.message ? err.message : err);
   }
 }

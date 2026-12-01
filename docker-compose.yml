@@ -41,3 +41,24 @@ services:
       options:
         max-size: "10m"
         max-file: "5"
+
+  # Outil a la demande, JAMAIS lance par `up -d` (il est derriere un profil) :
+  #
+  #   docker compose run --rm verifier
+  #
+  # Prouve que l authentification du compte tient sur CETTE machine : OWNER sur
+  # POLY_PROXY, bytecode confirme sur la chaine, et une requete L2 signee pour
+  # de vrai. Lecture seule integrale : aucun ordre, aucun fichier ecrit.
+  # C est aussi la porte que le passeur d ordres jouera a son demarrage.
+  verifier:
+    image: ${IMAGE:-ghcr.io/babgtech/ciamcapital-collecteur:latest}
+    profiles: ["outils"]
+    restart: "no"
+    env_file:
+      # 🔴 Le SEUL endroit ou vit la cle maitresse sur cette machine. En 0600,
+      # uid 1000, hors depot, hors image. `required: false` pour qu une machine
+      # sans secrets puisse quand meme faire tourner le collecteur, qui n en a
+      # pas besoin.
+      - path: ./secrets.env
+        required: false
+    command: ["node", "sondes/verifier-compte.mjs"]

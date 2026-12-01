@@ -16,7 +16,9 @@
     "collecter": "node src/collecteur.ts",
     "connecter": "node sondes/connecter.mjs",
     "sonder:compte": "node sondes/sonde-compte.mjs",
-    "sonder:approbations": "node sondes/sonde-approbations.mjs"
+    "sonder:approbations": "node sondes/sonde-approbations.mjs",
+    "verifier:compte": "node --env-file=.env sondes/verifier-compte.mjs",
+    "sonder:latence": "node sondes/sonde-latence.mjs"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

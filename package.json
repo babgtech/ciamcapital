@@ -18,7 +18,9 @@
     "sonder:compte": "node sondes/sonde-compte.mjs",
     "sonder:approbations": "node sondes/sonde-approbations.mjs",
     "verifier:compte": "node --env-file=.env sondes/verifier-compte.mjs",
-    "sonder:latence": "node sondes/sonde-latence.mjs"
+    "sonder:latence": "node sondes/sonde-latence.mjs",
+    "etat": "node --env-file=.env src/etat.ts",
+    "etat:une-fois": "node --env-file=.env src/etat.ts --une-fois"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

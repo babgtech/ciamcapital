@@ -82,7 +82,7 @@ L(`chaine        : minimal proxy EIP-1167 vers ${IMPL}`);
 let valeur;
 let ordres;
 try {
-  ordres = (await client.listOpenOrders({ pageSize: 10 }).firstPage()).items.length;
+  ordres = (await client.listOpenOrders().firstPage()).items.length;
   valeur = (await client.fetchPortfolioValue()).value;
 } catch (e) {
   echec(3, `auth L2 refusee : ${e?.message ?? e}`);

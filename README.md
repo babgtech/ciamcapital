@@ -61,7 +61,8 @@ sondes/sonde-compte.mjs       type de portefeuille, soldes, bilan réel — sans
 sondes/sonde-approbations.mjs les approbations du CLOB, lues sur la chaîne
 donnees/    enregistrements .jsonl (gitignorés)
   agregat/<jour>.jsonl       une ligne par marché et par minute. Minuscule, gardé pour toujours.
-  trames/<jour>T<h>.jsonl.gz deltas de carnet + échanges, ~550 Mo/jour, purgés à 14 jours.
+  trames/<jour>T<h>.jsonl.gz deltas de carnet + échanges, ~720 Mo/jour, purgés à 14 jours.
+web/        la page de surveillance + etat.json (écrit par src/etat.ts)
 ```
 
 ## Le compte, et les deux pièges de l'authentification
@@ -117,8 +118,36 @@ toujours : cette pile partage la machine avec une production, on le contrôle au
 l'espérer.
 
 ⚠️ Ce VPS porte la production de BOLO, et Browserless y consomme du CPU — ce qui se paie en
-latence. Choix assumé. **Le collecteur ne lit aucune clé** : il n'y a encore aucun secret sur
-le VPS, et il n'y en aura qu'au déploiement du passeur d'ordres.
+latence. Choix assumé. **Le collecteur ne lit aucune clé** ; seul `src/etat.ts` en a besoin.
+
+🟢 **Le VPS est 2,6× plus proche de la place que le poste de travail** (mesuré par
+`sondes/sonde-latence.mjs`, 20 échantillons) : `clob /time` 32 ms contre 83, première trame
+WSS 103 ms contre 379. Ne pas relancer le passeur d'ordres depuis Windows « pour tester ».
+
+## Le repère visuel
+
+`http://187.124.169.251:8088/` — utilisateur `ciam`, mot de passe dans `/root/ciam-acces.txt`
+sur le VPS. Cinq vérifications, le solde, le PnL, la stratégie, les marges par marché avec
+l'histogramme de la minute, et l'état du collecteur. Rafraîchi toutes les 10 s.
+
+| pièce | rôle |
+|---|---|
+| `src/etat.ts` | tourne en boucle sur le VPS, écrit `web/etat.json` (écriture **atomique**) |
+| `web/index.html` | page autonome, ne lit que `etat.json` |
+| `deploiement/nginx-ciam.conf` | vhost sur le **8088**, `auth_basic`, `noindex` |
+
+🔴 **La clé ne descend jamais dans le navigateur.** Lire le solde et les positions demande une
+requête signée : c'est `src/etat.ts` qui la fait, côté serveur, et la page ne lit qu'un JSON
+déjà calculé. La CI vérifie à chaque déploiement qu'**aucun secret de `secrets.env` n'apparaît
+dans `etat.json`**, et que le fichier a moins de 90 s.
+
+🔴 **La page n'est pas publique** : elle montre le solde, les positions et la stratégie. Et le
+nginx du VPS sert la production de BOLO — le workflow pose le vhost, lance `nginx -t`, et ne
+recharge **que** si le test est vert, sinon il restaure le fichier précédent et échoue.
+
+⚠️ En HTTP le mot de passe voyage en clair, et il n'y a **aucun pare-feu** sur cette machine.
+C'est provisoire : le jour où `ciamcapital.org` existe, basculer le vhost en 443 avec
+Let's Encrypt et faire tourner le mot de passe.
 
 ## Ce qu'il reste
 

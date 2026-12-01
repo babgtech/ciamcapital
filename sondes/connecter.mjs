@@ -148,7 +148,7 @@ L(`  🟢 ecrits dans .env (cle ...${id.key.slice(-4)}, non affichee)`);
 // la meme que le bot fera en boucle. Toujours aucun ordre.
 L('\n== EPREUVE DES IDENTIFIANTS (lecture seule) ==');
 try {
-  const page = await client.listOpenOrders({ pageSize: 10 }).firstPage();
+  const page = await client.listOpenOrders().firstPage();
   const valeur = await client.fetchPortfolioValue();
   L(`  🟢 auth L2 acceptee — ${page.items.length} ordre(s) ouvert(s)`);
   L(`  🟢 valeur du portefeuille : ${valeur.value}`);

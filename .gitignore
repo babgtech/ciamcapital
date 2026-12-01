@@ -12,3 +12,8 @@ donnees/
 node_modules/
 dist/
 *.log
+
+# Etat genere par src/etat.ts : il porte le solde et les positions du compte.
+# Genere, jamais versionne.
+web/etat.json
+web/etat.json.tmp

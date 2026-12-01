@@ -42,6 +42,38 @@ services:
         max-size: "10m"
         max-file: "5"
 
+  # Le generateur d etat du repere visuel. C est LUI qui porte la cle, parce
+  # qu il faut une requete signee pour lire le solde et les positions. Il
+  # n ecrit qu un fichier : web/etat.json, que nginx sert a la page.
+  # 🔴 Il ne passe AUCUN ordre.
+  etat:
+    image: ${IMAGE:-ghcr.io/babgtech/ciamcapital-collecteur:latest}
+    container_name: ciam-etat
+    restart: unless-stopped
+    env_file:
+      - path: ./secrets.env
+        required: false
+    environment:
+      # Le collecteur est joignable par son nom de service sur le reseau du
+      # projet : /sante n est PAS expose hors de la machine pour autant.
+      SANTE_URL: http://collecteur:8091/sante
+      SORTIE_ETAT: /app/web/etat.json
+      DOSSIER_AGREGAT: /app/donnees/agregat
+      PERIODE_ETAT_MS: ${PERIODE_ETAT_MS:-20000}
+    volumes:
+      # Les donnees en LECTURE SEULE : ce service n a aucune raison d y ecrire.
+      - ./donnees:/app/donnees:ro
+      - ./web:/app/web
+    depends_on:
+      collecteur:
+        condition: service_started
+    command: ["node", "src/etat.ts"]
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"
+
   # Outil a la demande, JAMAIS lance par `up -d` (il est derriere un profil) :
   #
   #   docker compose run --rm verifier

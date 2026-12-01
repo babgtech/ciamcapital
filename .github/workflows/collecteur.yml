@@ -101,12 +101,12 @@ jobs:
       # volume. D ou la regle : les deux montent, et par la meme preparation.
       - name: preparer les dossiers de donnees
         run: |
-          for d in "${{ env.CIBLE }}/donnees" /tmp/ciam-candidat-donnees; do
-            rm -rf /tmp/ciam-candidat-donnees
+          rm -rf /tmp/ciam-candidat-donnees
+          for d in "${{ env.CIBLE }}/donnees" "${{ env.CIBLE }}/web" /tmp/ciam-candidat-donnees; do
             mkdir -p "$d"
             chown -R 1000:1000 "$d"
           done
-          ls -ldn "${{ env.CIBLE }}/donnees" /tmp/ciam-candidat-donnees
+          ls -ldn "${{ env.CIBLE }}/donnees" "${{ env.CIBLE }}/web" /tmp/ciam-candidat-donnees
 
       # 🔴 LA PORTE. Le candidat tourne A COTE de la prod sur le 8092, avec un
       # volume monte dans un dossier jetable (jamais celui de la prod : deux
@@ -143,9 +143,37 @@ jobs:
             exit 1
           fi
 
+      # 🔴 Ce nginx sert la PRODUCTION DE BOLO. Une config fautive rechargee
+      # couperait bolomarket.app. Donc : on sauvegarde, on pose, on teste, et
+      # on ne recharge QUE si `nginx -t` est vert — sinon on restaure et on
+      # echoue bruyamment.
+      - name: poser le vhost nginx (avec retour arriere)
+        run: |
+          cible=/etc/nginx/sites-available/ciamcapital
+          lien=/etc/nginx/sites-enabled/ciamcapital
+          sauve=/tmp/ciam-vhost-precedent
+          [ -f "$cible" ] && cp "$cible" "$sauve" || rm -f "$sauve"
+          cp deploiement/nginx-ciam.conf "$cible"
+          ln -sfn "$cible" "$lien"
+          if ! nginx -t; then
+            echo "::error::nginx -t a REFUSE la config — retour arriere, BOLO intact"
+            if [ -f "$sauve" ]; then cp "$sauve" "$cible"; else rm -f "$cible" "$lien"; fi
+            nginx -t
+            exit 1
+          fi
+          # Le mot de passe est genere A LA MAIN une seule fois sur le VPS :
+          # la CI ne doit jamais fabriquer ni connaitre un secret d acces.
+          if [ ! -f /etc/nginx/ciam.htpasswd ]; then
+            echo "::warning::/etc/nginx/ciam.htpasswd absent — la page repondra 403 jusqu a sa creation"
+          fi
+          nginx -s reload
+          echo "vhost pose et nginx recharge"
+
       - name: deployer
         run: |
           cp docker-compose.yml "${{ env.CIBLE }}/docker-compose.yml"
+          cp web/index.html "${{ env.CIBLE }}/web/index.html"
+          chown -R 1000:1000 "${{ env.CIBLE }}/web"
           # Compose lit `.env` pour la SUBSTITUTION de variables : y ecrire le
           # digest fait qu un `docker compose up -d` lance a la main sur le VPS
           # relance la MEME image, et non un `:latest` flottant.
@@ -153,7 +181,7 @@ jobs:
           cd "${{ env.CIBLE }}"
           # --force-recreate : un `restart` garderait l environnement lu a la
           # creation du conteneur. C est le piege classique du §6 de BOLO.
-          IMAGE="${{ steps.img.outputs.ref }}" docker compose up -d --force-recreate collecteur
+          IMAGE="${{ steps.img.outputs.ref }}" docker compose up -d --force-recreate collecteur etat
 
       - name: verifier la prod
         run: |
@@ -170,6 +198,38 @@ jobs:
             exit 1
           fi
           docker image prune -f --filter "until=168h" || true
+
+      # Le repere visuel ne vaut que si son etat est FRAIS. On exige donc un
+      # etat.json ecrit il y a moins de 90 s — pas seulement un fichier present.
+      - name: verifier le repere visuel
+        run: |
+          f="${{ env.CIBLE }}/web/etat.json"
+          ok=0
+          for i in $(seq 1 20); do
+            if [ -s "$f" ]; then ok=1; break; fi
+            sleep 3
+          done
+          if [ "$ok" != "1" ]; then
+            docker logs --tail 60 ciam-etat || true
+            echo "::error::etat.json n a jamais ete ecrit"
+            exit 1
+          fi
+          age=$(( $(date +%s) - $(stat -c %Y "$f") ))
+          echo "etat.json : $(stat -c %s "$f") octets, ecrit il y a ${age}s"
+          if [ "$age" -gt 90 ]; then
+            echo "::error::etat.json est perime (${age}s) — le generateur ne tourne pas"
+            exit 1
+          fi
+          # 🔴 Et la verification qui compte vraiment : aucun secret dedans.
+          for v in POLYMARKET_PRIVATE_KEY POLYMARKET_CLOB_SECRET POLYMARKET_CLOB_PASSPHRASE; do
+            val=$(grep -E "^$v=" "${{ env.CIBLE }}/secrets.env" 2>/dev/null | cut -d= -f2-)
+            if [ -n "$val" ] && grep -qF -- "$val" "$f"; then
+              echo "::error::FUITE : $v apparait dans etat.json, qui est servi au navigateur"
+              exit 1
+            fi
+          done
+          echo "aucun secret dans etat.json"
+          python3 -c "import json,sys; d=json.load(open('$f')); print('toutVa =', d['toutVa']); [print(('  OK  ' if p['ok'] else '  KO  ')+p['nom']+' : '+p['detail']) for p in d['portes']]" || true
 
       - name: BOLO est-il intact ?
         # Cette pile partage la machine avec la production de BOLO. On le

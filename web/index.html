@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<title>CIAM Capital — état</title>
+<style>
+  /* Page servie par le nginx du VPS, pas un artefact : on assume le sombre. */
+  :root {
+    --fond: #0b0f14;
+    --panneau: #121823;
+    --panneau-haut: #1a2230;
+    --filet: #222d3d;
+    --texte: #e6edf5;
+    --discret: #8b9bb0;
+    --vert: #3ddc91;
+    --vert-fond: #0f2a1f;
+    --rouge: #ff6b6b;
+    --rouge-fond: #2c1418;
+    --ambre: #ffc34d;
+    --bleu: #5aa9ff;
+    --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 20px;
+    background: var(--fond); color: var(--texte);
+    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .page { max-width: 1180px; margin: 0 auto; }
+
+  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 18px; }
+  h1 { font-size: 19px; font-weight: 650; margin: 0; letter-spacing: -0.01em; }
+  h1 span { color: var(--discret); font-weight: 400; }
+  .quand { margin-left: auto; font: 12px/1 var(--mono); color: var(--discret); }
+
+  /* ---- la banniere d etat : le seul element qu on doit pouvoir lire de loin */
+  .verdict {
+    border: 1px solid var(--filet); border-radius: 12px;
+    padding: 18px 20px; margin-bottom: 16px;
+    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+  }
+  .verdict.ok { background: var(--vert-fond); border-color: #1d5a40; }
+  .verdict.ko { background: var(--rouge-fond); border-color: #6b2730; }
+  .verdict .pastille { width: 12px; height: 12px; border-radius: 50%; flex: none; }
+  .verdict.ok .pastille { background: var(--vert); box-shadow: 0 0 0 4px #3ddc9122; }
+  .verdict.ko .pastille { background: var(--rouge); box-shadow: 0 0 0 4px #ff6b6b22; }
+  .verdict .mot { font-size: 20px; font-weight: 650; letter-spacing: -0.01em; }
+  .verdict.ok .mot { color: var(--vert); }
+  .verdict.ko .mot { color: var(--rouge); }
+  .verdict .pourquoi { color: var(--discret); font-size: 13px; }
+
+  /* ---- un avertissement de peremption : une page qui montre du vieux sans le
+         dire est le pire des mensonges */
+  .perime {
+    background: #3a2a00; border: 1px solid var(--ambre); color: var(--ambre);
+    border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; font-size: 14px;
+  }
+  .perime[hidden] { display: none; }
+
+  .grille { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); margin-bottom: 14px; }
+  .bloc { background: var(--panneau); border: 1px solid var(--filet); border-radius: 12px; padding: 16px; }
+  .bloc h2 {
+    font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
+    color: var(--discret); margin: 0 0 12px; font-weight: 600;
+  }
+
+  .portes { display: grid; gap: 8px; }
+  .porte { display: flex; align-items: baseline; gap: 10px; font-size: 14px; }
+  .porte .p { width: 8px; height: 8px; border-radius: 50%; flex: none; margin-top: 6px; }
+  .porte.ok .p { background: var(--vert); }
+  .porte.ko .p { background: var(--rouge); }
+  .porte .nom { flex: none; min-width: 164px; }
+  .porte .det { color: var(--discret); font: 12px/1.5 var(--mono); }
+  .porte.ko .det { color: var(--rouge); }
+
+  .chiffres { display: grid; gap: 2px 18px; grid-template-columns: 1fr auto; font-size: 14px; }
+  .chiffres dt { color: var(--discret); }
+  .chiffres dd { margin: 0; font: 14px/1.5 var(--mono); text-align: right; }
+  .chiffres dd.gros { font-size: 20px; font-weight: 600; }
+  .pos { color: var(--vert); }
+  .neg { color: var(--rouge); }
+
+  /* ---- les marches : une ligne par marche, scrollable sur petit ecran */
+  .defile { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-size: 13px; min-width: 620px; }
+  th, td { text-align: right; padding: 7px 10px; border-bottom: 1px solid var(--filet); white-space: nowrap; }
+  th {
+    color: var(--discret); font-size: 10px; text-transform: uppercase;
+    letter-spacing: 0.06em; font-weight: 600; border-bottom-color: var(--panneau-haut);
+  }
+  th:first-child, td:first-child { text-align: left; }
+  td { font-family: var(--mono); }
+  td.nom { font-family: inherit; }
+  tr:last-child td { border-bottom: none; }
+
+  /* ---- l histogramme de la marge, en cents : des barres dessinees en CSS */
+  .histo { display: flex; align-items: flex-end; gap: 2px; height: 30px; }
+  .histo i {
+    display: block; width: 7px; background: var(--bleu); border-radius: 1px 1px 0 0;
+    min-height: 2px; opacity: 0.85;
+  }
+  .histo i.chaud { background: var(--ambre); }
+  .legende { font: 10px/1 var(--mono); color: var(--discret); margin-top: 4px; }
+
+  .regle { font-size: 14px; color: var(--texte); margin: 0 0 10px; }
+  .note { font-size: 13px; color: var(--discret); margin: 10px 0 0; }
+  .etiquette {
+    display: inline-block; padding: 2px 8px; border-radius: 4px;
+    font: 600 10px/1.6 var(--mono); text-transform: uppercase; letter-spacing: 0.06em;
+  }
+  .etiquette.non { background: var(--rouge-fond); color: var(--rouge); border: 1px solid #6b2730; }
+  .etiquette.oui { background: var(--vert-fond); color: var(--vert); border: 1px solid #1d5a40; }
+
+  .ennuis { background: var(--rouge-fond); border-color: #6b2730; }
+  .ennuis[hidden] { display: none; }
+  .ennuis ul { margin: 0; padding-left: 18px; }
+  .ennuis li { font: 12px/1.6 var(--mono); color: var(--rouge); }
+
+  footer { color: var(--discret); font-size: 12px; margin-top: 18px; }
+  code { font: 12px var(--mono); color: var(--discret); }
+  @media (max-width: 560px) { body { padding: 12px; } .porte .nom { min-width: 0; } }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <h1>CIAM Capital <span>· ensembles complets</span></h1>
+    <div class="quand" id="quand">chargement…</div>
+  </header>
+
+  <div class="verdict" id="verdict">
+    <span class="pastille"></span>
+    <span class="mot" id="mot">…</span>
+    <span class="pourquoi" id="pourquoi"></span>
+  </div>
+
+  <div class="perime" id="perime" hidden></div>
+
+  <div class="grille">
+    <section class="bloc">
+      <h2>Ce qui est branché</h2>
+      <div class="portes" id="portes"></div>
+    </section>
+
+    <section class="bloc">
+      <h2>Le compte</h2>
+      <dl class="chiffres" id="compte"></dl>
+    </section>
+
+    <section class="bloc">
+      <h2>Le collecteur</h2>
+      <dl class="chiffres" id="collecteur"></dl>
+    </section>
+  </div>
+
+  <section class="bloc" style="margin-bottom:14px">
+    <h2>La stratégie</h2>
+    <p class="regle" id="regle"></p>
+    <dl class="chiffres" id="strategie"></dl>
+    <p class="note" id="risque"></p>
+  </section>
+
+  <section class="bloc" style="margin-bottom:14px">
+    <h2>Les marchés suivis · dernière minute mesurée</h2>
+    <div class="defile">
+      <table>
+        <thead>
+          <tr>
+            <th>Marché</th><th>Marge moy</th><th>min</th><th>max</th>
+            <th>Profondeur</th><th>min</th><th>Échanges</th><th>Notionnel</th>
+            <th>Répartition de la marge</th>
+          </tr>
+        </thead>
+        <tbody id="marches"></tbody>
+      </table>
+    </div>
+    <p class="legende">Les barres montrent combien de secondes la marge valait 1, 2, 3… cents dans la minute. Ambre = 5 cents et plus.</p>
+  </section>
+
+  <section class="bloc" id="blocPositions" hidden style="margin-bottom:14px">
+    <h2>Positions</h2>
+    <div class="defile">
+      <table>
+        <thead><tr><th>Marché</th><th>Issue</th><th>Parts</th><th>Prix moy</th><th>Valeur</th><th>PnL</th><th>État</th></tr></thead>
+        <tbody id="positions"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="bloc ennuis" id="blocEnnuis" hidden>
+    <h2>Ennuis rencontrés en relevant l'état</h2>
+    <ul id="ennuis"></ul>
+  </section>
+
+  <footer>
+    Lecture seule. Cette page n'affiche que <code>etat.json</code>, écrit côté serveur ;
+    aucune clé ne descend dans le navigateur. Rafraîchissement toutes les 10 s.
+  </footer>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const nf = (n, d = 2) => (n === null || n === undefined || Number.isNaN(Number(n)) ? '—' : Number(n).toLocaleString('fr-FR', { minimumFractionDigits: d, maximumFractionDigits: d }));
+const ni = (n) => (n === null || n === undefined ? '—' : Number(n).toLocaleString('fr-FR'));
+const cents = (x) => (x === null || x === undefined ? '—' : (Number(x) * 100).toFixed(2) + ' c');
+
+function signe(n) {
+  if (n === null || n === undefined) return '';
+  return Number(n) > 0 ? 'pos' : Number(n) < 0 ? 'neg' : '';
+}
+function lignes(dl, paires) {
+  dl.replaceChildren();
+  for (const [nom, valeur, classe] of paires) {
+    const dt = document.createElement('dt'); dt.textContent = nom;
+    const dd = document.createElement('dd'); dd.textContent = valeur;
+    if (classe) dd.className = classe;
+    dl.append(dt, dd);
+  }
+}
+
+function histogramme(h) {
+  const cel = document.createElement('td');
+  if (!h || Object.keys(h).length === 0) { cel.textContent = '—'; return cel; }
+  const boite = document.createElement('div');
+  boite.className = 'histo';
+  const clefs = Object.keys(h).map(Number).sort((a, b) => a - b);
+  const plafond = Math.max(...clefs.map((c) => h[String(c)]));
+  // On dessine de 1 cent jusqu au plus grand observe : les trous se voient.
+  for (let c = Math.min(1, clefs[0]); c <= clefs[clefs.length - 1]; c++) {
+    const v = h[String(c)] ?? 0;
+    const barre = document.createElement('i');
+    barre.style.height = `${Math.max(2, Math.round((v / plafond) * 30))}px`;
+    if (c >= 5) barre.className = 'chaud';
+    barre.title = `${c} cent${c > 1 ? 's' : ''} : ${v} s`;
+    boite.append(barre);
+  }
+  cel.append(boite);
+  return cel;
+}
+
+function rendre(e) {
+  const t = new Date(e.horodatage);
+  $('quand').textContent = `relevé ${t.toLocaleTimeString('fr-FR')}`;
+
+  // ---- le verdict
+  const v = $('verdict');
+  v.className = 'verdict ' + (e.toutVa ? 'ok' : 'ko');
+  const casses = (e.portes || []).filter((p) => !p.ok);
+  $('mot').textContent = e.toutVa ? 'TOUT EST CONNECTÉ' : 'QUELQUE CHOSE EST CASSÉ';
+  $('pourquoi').textContent = e.toutVa
+    ? `les ${(e.portes || []).length} vérifications passent · aucun ordre n'est passé`
+    : casses.map((p) => p.nom).join(' · ');
+
+  // ---- peremption : un etat vieux de plus de 90 s n est plus un etat
+  const age = Math.round((Date.now() - t.getTime()) / 1000);
+  const p = $('perime');
+  if (age > 90) {
+    p.hidden = false;
+    p.textContent = `⚠️ Cet état date de ${age} s. Le générateur ne tourne probablement plus — ce que vous lisez est peut-être faux.`;
+  } else p.hidden = true;
+
+  // ---- les portes
+  const dp = $('portes');
+  dp.replaceChildren();
+  for (const po of e.portes || []) {
+    const d = document.createElement('div');
+    d.className = 'porte ' + (po.ok ? 'ok' : 'ko');
+    const pas = document.createElement('span'); pas.className = 'p';
+    const nom = document.createElement('span'); nom.className = 'nom'; nom.textContent = po.nom;
+    const det = document.createElement('span'); det.className = 'det'; det.textContent = po.detail;
+    d.append(pas, nom, det);
+    dp.append(d);
+  }
+
+  // ---- le compte
+  const c = e.compte || {};
+  lignes($('compte'), [
+    ['Solde disponible', nf(c.soldePusd) + ' pUSD', 'gros'],
+    ['PnL réalisé', nf(c.pnlRealise) + ' $', signe(c.pnlRealise)],
+    ['Volume traité', nf(c.volumeUsdc, 0) + ' $'],
+    ['Échanges', ni(c.echanges) + ' sur ' + ni(c.marchesTraites) + ' marchés'],
+    ['Plus gros gain', nf(c.plusGrosGain) + ' $'],
+    ['Frais nets payés', nf(c.fraisNets) + ' $', signe(c.fraisNets)],
+    ['dont remboursés', '+' + nf(c.fraisRembourses) + ' $', 'pos'],
+    ['Rabais maker touchés', nf(c.rabaisMaker) + ' $'],
+    ['Ordres ouverts', ni(c.ordresOuverts)],
+    ['Positions à racheter', ni(c.positionsARacheter)],
+  ]);
+
+  // ---- le collecteur
+  const k = e.collecteur || {};
+  const mo = k.octetsTrames ? (k.octetsTrames / 1048576).toFixed(1) + ' Mo' : '—';
+  lignes($('collecteur'), [
+    ['Trames reçues', ni(k.trames), 'gros'],
+    ['Échanges vus', ni(k.echanges)],
+    ['Silence', k.silenceS === null || k.silenceS === undefined ? '—' : k.silenceS + ' s', Number(k.silenceS) > 30 ? 'neg' : ''],
+    ['En marche depuis', k.depuisS ? Math.floor(k.depuisS / 60) + ' min' : '—'],
+    ['Minutes agrégées', ni(k.lignesAgregat)],
+    ['Volume lu', mo],
+    ['Reconnexions', ni(k.reconnexions), Number(k.reconnexions) > 0 ? 'neg' : ''],
+    ['Rétention', (k.retentionJours ?? '—') + ' jours'],
+    ['Marchés suivis', ni((k.marches || []).length)],
+  ]);
+
+  // ---- la strategie
+  const s = e.strategie || {};
+  $('regle').textContent = s.regle || '';
+  const passe = document.createElement('span');
+  passe.className = 'etiquette ' + (s.passeDesOrdres ? 'oui' : 'non');
+  passe.textContent = s.passeDesOrdres ? 'ordres actifs' : 'aucun ordre passé';
+  lignes($('strategie'), [
+    ['Marché visé', s.nom || '—'],
+    ['Gain par paire', s.gainParPaire || '—'],
+    ['Frais maker', nf(s.fraisMaker, 0) + ' %'],
+    ['Frais taker (BTC 5 min)', nf(Number(s.fraisTakerBtc5m) * 100, 0) + ' %'],
+    ['Coût de sortie d’une jambe seule', nf(s.coutSortieJambeSeuleCents) + ' c par part', 'neg'],
+  ]);
+  const dd = document.createElement('dd'); dd.append(passe);
+  const dt = document.createElement('dt'); dt.textContent = 'État';
+  $('strategie').append(dt, dd);
+  $('risque').textContent = `${s.risque || ''} ${s.bloquePar ? '— ' + s.bloquePar : ''}`;
+
+  // ---- les marches
+  const tb = $('marches');
+  tb.replaceChildren();
+  for (const m of e.marches || []) {
+    const tr = document.createElement('tr');
+    const court = String(m.slug || '').replace('btc-updown-5m-', '');
+    const fin = Number(court) ? new Date(Number(court) * 1000).toLocaleTimeString('fr-FR') : court;
+    const cel = (txt, cls) => { const td = document.createElement('td'); td.textContent = txt; if (cls) td.className = cls; return td; };
+    tr.append(cel(fin, 'nom'));
+    tr.append(cel(cents(m.margeMoy)));
+    tr.append(cel(cents(m.margeMin)));
+    tr.append(cel(cents(m.margeMax)));
+    tr.append(cel(m.profondeurMoy === null ? '—' : nf(m.profondeurMoy, 0)));
+    tr.append(cel(m.profondeurMin === null ? '—' : nf(m.profondeurMin, 2)));
+    tr.append(cel(ni(m.echanges)));
+    tr.append(cel(nf(m.notionnel, 0) + ' $'));
+    tr.append(histogramme(m.histogrammeCents));
+    tb.append(tr);
+  }
+  if ((e.marches || []).length === 0) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 9; td.className = 'nom'; td.textContent = 'aucune minute agrégée pour l’instant';
+    tr.append(td); tb.append(tr);
+  }
+
+  // ---- les positions
+  const bp = $('blocPositions');
+  const tp = $('positions');
+  tp.replaceChildren();
+  const pos = e.positions || [];
+  bp.hidden = pos.length === 0;
+  for (const po of pos) {
+    const tr = document.createElement('tr');
+    const cel = (txt, cls) => { const td = document.createElement('td'); td.textContent = txt; if (cls) td.className = cls; return td; };
+    tr.append(cel(po.titre, 'nom'));
+    tr.append(cel(po.issue, 'nom'));
+    tr.append(cel(nf(po.parts, 2)));
+    tr.append(cel(nf(po.prixMoyen, 4)));
+    tr.append(cel(nf(po.valeur) + ' $'));
+    tr.append(cel(nf(po.pnl) + ' $', signe(po.pnl)));
+    tr.append(cel(po.etat, 'nom'));
+    tp.append(tr);
+  }
+
+  // ---- les ennuis
+  const be = $('blocEnnuis');
+  const ue = $('ennuis');
+  ue.replaceChildren();
+  const en = e.ennuis || [];
+  be.hidden = en.length === 0;
+  for (const x of en) { const li = document.createElement('li'); li.textContent = x; ue.append(li); }
+}
+
+async function relire() {
+  try {
+    // `cache: no-store` : sans lui le navigateur sert un etat perime et la page
+    // mentirait en silence.
+    const r = await fetch('etat.json?' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) throw new Error('etat.json → ' + r.status);
+    rendre(await r.json());
+  } catch (err) {
+    const v = $('verdict');
+    v.className = 'verdict ko';
+    $('mot').textContent = 'ÉTAT ILLISIBLE';
+    $('pourquoi').textContent = String(err && err.message ? err.message : err);
+  }
+}
+relire();
+setInterval(relire, 10_000);
+</script>
+</body>
+</html>

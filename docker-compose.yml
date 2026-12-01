@@ -14,7 +14,15 @@ services:
     environment:
       RETENTION_JOURS: ${RETENTION_JOURS:-14}
       PORT_SANTE: 8091
+    # Le collecteur ne lit AUCUNE cle : pas d `env_file` ici, donc aucun secret
+    # a bord. Quand le passeur d ordres arrivera, ses secrets iront dans un
+    # fichier A PART (`secrets.env`, 0600) — jamais dans le `.env` que compose
+    # utilise pour la substitution, qui est ecrit par la CI a chaque deploiement.
     volumes:
+      # 🔴 Ce dossier hote DOIT appartenir a l uid 1000 : l image tourne en
+      # USER node, et un bind mount ECRASE le chown fait dans l image. Un
+      # dossier en root:root tue le collecteur sur EACCES au demarrage.
+      # Le workflow s en charge ; a la main : chown -R 1000:1000 ./donnees
       - ./donnees:/app/donnees
     ports:
       # 🔴 UNIQUEMENT en loopback. /sante publie l etat du collecteur ; rien

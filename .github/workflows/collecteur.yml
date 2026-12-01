@@ -91,16 +91,35 @@ jobs:
       - name: tirer l image
         run: docker pull "${{ steps.img.outputs.ref }}"
 
-      # 🔴 LA PORTE. Le candidat tourne A COTE de la prod, sur le 8092, SANS
-      # volume monte (sinon deux collecteurs ecriraient les memes fichiers).
+      # Prepare les dossiers de donnees — pour la prod ET pour le candidat, par
+      # LES MEMES commandes.
+      #
+      # 🔴 L image tourne en USER node (uid 1000) et un bind mount ECRASE le
+      # chown fait dans l image : un dossier hote en root:root fait mourir le
+      # collecteur sur EACCES. C est exactement ce qui est arrive au premier
+      # deploiement, et le candidat ne l a pas vu parce qu il tournait SANS
+      # volume. D ou la regle : les deux montent, et par la meme preparation.
+      - name: preparer les dossiers de donnees
+        run: |
+          for d in "${{ env.CIBLE }}/donnees" /tmp/ciam-candidat-donnees; do
+            rm -rf /tmp/ciam-candidat-donnees
+            mkdir -p "$d"
+            chown -R 1000:1000 "$d"
+          done
+          ls -ldn "${{ env.CIBLE }}/donnees" /tmp/ciam-candidat-donnees
+
+      # 🔴 LA PORTE. Le candidat tourne A COTE de la prod sur le 8092, avec un
+      # volume monte dans un dossier jetable (jamais celui de la prod : deux
+      # collecteurs y ecriraient les memes fichiers).
       # /sante rend 503 tant qu aucune trame n est arrivee : `curl -f` echoue
-      # donc jusqu a ce que le flux morde VRAIMENT. Un conteneur qui demarre
-      # sans rien recevoir ne passe pas.
+      # donc jusqu a ce que le flux morde VRAIMENT. Et on exige en plus qu un
+      # fichier ait ETE ECRIT dans le volume — un 200 ne prouve pas l ecriture.
       - name: smoke-test du candidat
         run: |
           docker rm -f ciam-candidat 2>/dev/null || true
           docker run -d --name ciam-candidat \
             -p 127.0.0.1:8092:8091 \
+            -v /tmp/ciam-candidat-donnees:/app/donnees \
             "${{ steps.img.outputs.ref }}"
           ok=0
           for i in $(seq 1 20); do
@@ -109,18 +128,28 @@ jobs:
           done
           echo "--- /sante du candidat ---"
           cat /tmp/candidat.json 2>/dev/null || echo "(aucune reponse saine)"
+          echo "--- ce que le candidat a ECRIT dans son volume ---"
+          find /tmp/ciam-candidat-donnees -type f -printf '%s\t%p\n' 2>/dev/null || true
+          ecrit=$(find /tmp/ciam-candidat-donnees -name '*.jsonl.gz' -size +0 2>/dev/null | wc -l)
           docker logs --tail 40 ciam-candidat || true
           docker rm -f ciam-candidat >/dev/null 2>&1 || true
+          rm -rf /tmp/ciam-candidat-donnees
           if [ "$ok" != "1" ]; then
             echo "::error::le candidat n a jamais rendu /sante en 200 — la prod reste sur l ancienne image"
+            exit 1
+          fi
+          if [ "$ecrit" -lt 1 ]; then
+            echo "::error::le candidat est sain mais n a RIEN ecrit dans son volume monte (droits ?)"
             exit 1
           fi
 
       - name: deployer
         run: |
-          mkdir -p "${{ env.CIBLE }}/donnees"
           cp docker-compose.yml "${{ env.CIBLE }}/docker-compose.yml"
-          printf 'IMAGE=%s\n' "${{ steps.img.outputs.ref }}" > "${{ env.CIBLE }}/.env.image"
+          # Compose lit `.env` pour la SUBSTITUTION de variables : y ecrire le
+          # digest fait qu un `docker compose up -d` lance a la main sur le VPS
+          # relance la MEME image, et non un `:latest` flottant.
+          printf 'IMAGE=%s\n' "${{ steps.img.outputs.ref }}" > "${{ env.CIBLE }}/.env"
           cd "${{ env.CIBLE }}"
           # --force-recreate : un `restart` garderait l environnement lu a la
           # creation du conteneur. C est le piege classique du §6 de BOLO.

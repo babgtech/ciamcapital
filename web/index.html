@@ -383,7 +383,11 @@ async function relire() {
     // mentirait en silence.
     const r = await fetch('etat.json?' + Date.now(), { cache: 'no-store' });
     if (!r.ok) throw new Error('etat.json → ' + r.status);
-    rendre(await r.json());
+    const corps = await r.json();
+    // L API enveloppe sa reponse : { horodatage, ageS, perime, donnees }.
+    // La page accepte les deux formes — enveloppee ou brute — pour rester la
+    // MEME page servie par le VPS et, demain, depuis Hostinger.
+    rendre(corps && corps.donnees ? corps.donnees : corps);
   } catch (err) {
     const v = $('verdict');
     v.className = 'verdict ko';

@@ -42,37 +42,45 @@ services:
         max-size: "10m"
         max-file: "5"
 
-  # Le generateur d etat du repere visuel. C est LUI qui porte la cle, parce
-  # qu il faut une requete signee pour lire le solde et les positions. Il
-  # n ecrit qu un fichier : web/etat.json, que nginx sert a la page.
-  # 🔴 Il ne passe AUCUN ordre.
-  etat:
+  # 🔴 LE CŒUR. L API vit ici, et c est le SEUL endroit ou vivent les secrets.
+  # Le front (dist/ sur Hostinger) ne fait que la consommer : il ne contient
+  # aucune cle. Derriere Cloudflare plus tard ; en loopback en attendant.
+  api:
     image: ${IMAGE:-ghcr.io/babgtech/ciamcapital-collecteur:latest}
-    container_name: ciam-etat
+    container_name: ciam-api
     restart: unless-stopped
     env_file:
       - path: ./secrets.env
         required: false
     environment:
-      # Le collecteur est joignable par son nom de service sur le reseau du
-      # projet : /sante n est PAS expose hors de la machine pour autant.
+      PORT_API: 8090
       SANTE_URL: http://collecteur:8091/sante
-      SORTIE_ETAT: /app/web/etat.json
       DOSSIER_AGREGAT: /app/donnees/agregat
       PERIODE_ETAT_MS: ${PERIODE_ETAT_MS:-20000}
+      API_ORIGINES: ${API_ORIGINES:-https://ciamcapital.org}
+      API_PLAFOND: ${API_PLAFOND:-120}
     volumes:
-      # Les donnees en LECTURE SEULE : ce service n a aucune raison d y ecrire.
+      # En LECTURE SEULE : l API n a aucune raison d ecrire dans les donnees.
       - ./donnees:/app/donnees:ro
-      - ./web:/app/web
+    ports:
+      # Loopback uniquement. C est nginx qui l exposera au monde, en HTTPS,
+      # quand le domaine existera.
+      - "127.0.0.1:${PORT_API_HOTE:-8090}:8090"
     depends_on:
       collecteur:
         condition: service_started
-    command: ["node", "src/etat.ts"]
+    healthcheck:
+      # /v1/sante rend 503 si l etat n a pas ete recalcule depuis 2 min.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8090/v1/sante').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 60s
+      timeout: 10s
+      start_period: 45s
+      retries: 3
     logging:
       driver: json-file
       options:
-        max-size: "5m"
-        max-file: "3"
+        max-size: "10m"
+        max-file: "5"
 
   # Outil a la demande, JAMAIS lance par `up -d` (il est derriere un profil) :
   #

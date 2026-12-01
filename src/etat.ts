@@ -13,6 +13,7 @@
 // AUCUN ORDRE n est passe. Tout est en lecture.
 
 import { mkdir, rename, writeFile, readdir, readFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
 import { createSecureClient, WalletType } from '@polymarket/client';
 import { privateKey } from '@polymarket/client/viem';
 
@@ -108,7 +109,11 @@ async function dernieresMinutes(): Promise<Record<string, unknown>[]> {
   }
 }
 
-async function construire(): Promise<Record<string, unknown>> {
+/**
+ * Releve l etat complet du systeme. Exporte : `src/api.ts` s en sert pour
+ * servir /v1/etat, et le bloc du bas s en sert pour ecrire le fichier.
+ */
+export async function construire(): Promise<Record<string, unknown>> {
   const portes: Porte[] = [];
   const ennui: string[] = [];
   const essai = async <T>(quoi: string, f: () => Promise<T>): Promise<T | null> => {
@@ -277,11 +282,23 @@ async function tour(): Promise<void> {
   }
 }
 
-await tour();
-// `--une-fois` ecrit l etat et sort. Sert en local, et au smoke-test de la CI :
-// un generateur qui boucle ne peut pas etre teste par un code de sortie.
-if (process.argv.includes('--une-fois')) {
-  client?.close?.();
-  process.exit(0);
+/**
+ * Le bloc ci-dessous ne s execute QUE si ce fichier est lance directement.
+ * Sans cette garde, `import { construire } from './etat.ts'` depuis l API
+ * demarrerait une seconde boucle d ecriture en silence.
+ */
+const lanceDirectement =
+  Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1] as string).href;
+
+if (lanceDirectement) {
+  await tour();
+  // `--une-fois` ecrit l etat et sort. Sert en local, et au smoke-test de la
+  // CI : un generateur qui boucle ne peut pas etre teste par un code de sortie.
+  if (process.argv.includes('--une-fois')) {
+    // `client` n est affecte que dans `clientSignant()` : l analyse de flux le
+    // voit encore a `null` ici et le reduit a `never`. On passe par une vue.
+    (client as { close?: () => void } | null)?.close?.();
+    process.exit(0);
+  }
+  setInterval(() => void tour(), PERIODE_MS);
 }
-setInterval(() => void tour(), PERIODE_MS);

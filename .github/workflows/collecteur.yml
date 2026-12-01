@@ -149,6 +149,10 @@ jobs:
       # echoue bruyamment.
       - name: poser le vhost nginx (avec retour arriere)
         run: |
+          # `include /etc/nginx/ciam-jeton.conf` fait echouer `nginx -t` si le
+          # fichier manque. On pose un vide : l API rendra 401, ce qui se voit,
+          # au lieu de bloquer tout le deploiement.
+          [ -f /etc/nginx/ciam-jeton.conf ] || { : > /etc/nginx/ciam-jeton.conf; echo "::warning::/etc/nginx/ciam-jeton.conf cree VIDE — /etat.json rendra 401 jusqu a ce qu un jeton y soit pose"; }
           cible=/etc/nginx/sites-available/ciamcapital
           lien=/etc/nginx/sites-enabled/ciamcapital
           sauve=/tmp/ciam-vhost-precedent
@@ -181,7 +185,7 @@ jobs:
           cd "${{ env.CIBLE }}"
           # --force-recreate : un `restart` garderait l environnement lu a la
           # creation du conteneur. C est le piege classique du §6 de BOLO.
-          IMAGE="${{ steps.img.outputs.ref }}" docker compose up -d --force-recreate collecteur etat
+          IMAGE="${{ steps.img.outputs.ref }}" docker compose up -d --force-recreate collecteur api
 
       - name: verifier la prod
         run: |
@@ -199,37 +203,48 @@ jobs:
           fi
           docker image prune -f --filter "until=168h" || true
 
-      # Le repere visuel ne vaut que si son etat est FRAIS. On exige donc un
-      # etat.json ecrit il y a moins de 90 s — pas seulement un fichier present.
-      - name: verifier le repere visuel
+      # L API est le cœur : on ne se contente pas de la voir demarrer.
+      - name: verifier l API
         run: |
-          f="${{ env.CIBLE }}/web/etat.json"
           ok=0
           for i in $(seq 1 20); do
-            if [ -s "$f" ]; then ok=1; break; fi
+            if curl -fsS http://127.0.0.1:8090/v1/sante > /tmp/api-sante.json 2>/dev/null; then ok=1; break; fi
             sleep 3
           done
+          echo "--- /v1/sante ---"
+          cat /tmp/api-sante.json 2>/dev/null || echo "(aucune reponse saine)"
           if [ "$ok" != "1" ]; then
-            docker logs --tail 60 ciam-etat || true
-            echo "::error::etat.json n a jamais ete ecrit"
+            docker logs --tail 60 ciam-api || true
+            echo "::error::l API ne rend pas /v1/sante en 200"
             exit 1
           fi
-          age=$(( $(date +%s) - $(stat -c %Y "$f") ))
-          echo "etat.json : $(stat -c %s "$f") octets, ecrit il y a ${age}s"
-          if [ "$age" -gt 90 ]; then
-            echo "::error::etat.json est perime (${age}s) — le generateur ne tourne pas"
+
+          # 🔴 Une route protegee DOIT refuser sans jeton. Si elle repond 200,
+          # le solde du compte est lisible par quiconque atteint le port.
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/v1/etat)
+          echo "/v1/etat sans jeton -> $code"
+          if [ "$code" != "401" ]; then
+            echo "::error::/v1/etat repond $code sans jeton — il devrait rendre 401"
             exit 1
           fi
-          # 🔴 Et la verification qui compte vraiment : aucun secret dedans.
-          for v in POLYMARKET_PRIVATE_KEY POLYMARKET_CLOB_SECRET POLYMARKET_CLOB_PASSPHRASE; do
+
+          jeton=$(grep -E '^API_JETON=' "${{ env.CIBLE }}/secrets.env" 2>/dev/null | cut -d= -f2-)
+          if [ -z "$jeton" ]; then
+            echo "::warning::API_JETON absent de secrets.env — l API ne demarrera pas ; verification authentifiee sautee"
+            exit 0
+          fi
+          corps=$(curl -fsS -H "Authorization: Bearer $jeton" http://127.0.0.1:8090/v1/etat)
+          echo "$corps" | head -c 400; echo
+
+          # 🔴 Et la verification qui compte : aucun secret dans la reponse.
+          for v in POLYMARKET_PRIVATE_KEY POLYMARKET_CLOB_SECRET POLYMARKET_CLOB_PASSPHRASE API_JETON; do
             val=$(grep -E "^$v=" "${{ env.CIBLE }}/secrets.env" 2>/dev/null | cut -d= -f2-)
-            if [ -n "$val" ] && grep -qF -- "$val" "$f"; then
-              echo "::error::FUITE : $v apparait dans etat.json, qui est servi au navigateur"
+            if [ -n "$val" ] && printf '%s' "$corps" | grep -qF -- "$val"; then
+              echo "::error::FUITE : $v apparait dans la reponse de /v1/etat"
               exit 1
             fi
           done
-          echo "aucun secret dans etat.json"
-          python3 -c "import json,sys; d=json.load(open('$f')); print('toutVa =', d['toutVa']); [print(('  OK  ' if p['ok'] else '  KO  ')+p['nom']+' : '+p['detail']) for p in d['portes']]" || true
+          echo "aucun secret dans /v1/etat"
 
       - name: BOLO est-il intact ?
         # Cette pile partage la machine avec la production de BOLO. On le

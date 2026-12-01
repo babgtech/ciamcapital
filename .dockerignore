@@ -1,0 +1,18 @@
+# Les enregistrements font des centaines de Mo : jamais dans le contexte de build.
+donnees/
+*.jsonl
+*.jsonl.gz
+
+# Reinstalles proprement par `npm ci` dans l image.
+node_modules/
+
+# 🔴 Et surtout : aucun secret ne doit pouvoir entrer dans une couche d image.
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+
+.git/
+.github/
+*.log

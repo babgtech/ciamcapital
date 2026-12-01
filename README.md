@@ -4,7 +4,11 @@ Moteur d'**ensembles complets** sur Polymarket : acheter YES **et** NO en maker,
 somme inférieure à 1,00 $. Un ensemble complet (1 YES + 1 NO) paie 1,00 $ à la résolution
 quoi qu'il arrive — **aucun risque directionnel**.
 
-Node ≥ 24 : `WebSocket` et l'exécution directe des `.ts` sont natifs. **Aucune dépendance.**
+Node ≥ 24 : `WebSocket` et l'exécution directe des `.ts` sont natifs — rien à transpiler,
+aucun bundler. **Deux dépendances, et deux seulement** : `@polymarket/client` + `viem`,
+pour signer les ordres. Node n'a ni keccak256 (son `sha3-256` est un autre algorithme) ni
+signature secp256k1 Ethereum : l'EIP-712 est hors de portée de la stdlib. Tout le reste —
+sondes, collecteur, analyse — ne dépend de rien.
 
 ## Ce qui est mesuré (30 novembre 2026)
 
@@ -51,8 +55,34 @@ sondes/     sondes ponctuelles en lecture seule (aucune clé)
 src/place.ts        adresses, constantes mesurées, découverte des marchés, calcul des marges
 src/enregistreur.ts enregistre le flux WSS BRUT + rapport de découverte du protocole
 src/analyser.ts     rejoue un enregistrement : frais réels, distribution de la marge, profondeur
-donnees/    enregistrements .jsonl (gitignorés : ~15 Go/jour)
+src/collecteur.ts   COLLECTE CONTINUE : agrégat par minute + trames compactes gzippées, /sante
+sondes/connecter.mjs  connecte le compte et dérive les identifiants CLOB (ne passe aucun ordre)
+sondes/sonde-compte.mjs       type de portefeuille, soldes, bilan réel — sans aucune clé
+sondes/sonde-approbations.mjs les approbations du CLOB, lues sur la chaîne
+donnees/    enregistrements .jsonl (gitignorés)
+  agregat/<jour>.jsonl       une ligne par marché et par minute. Minuscule, gardé pour toujours.
+  trames/<jour>T<h>.jsonl.gz deltas de carnet + échanges, ~550 Mo/jour, purgés à 14 jours.
 ```
+
+## Le compte, et les deux pièges de l'authentification
+
+Compte `0x78853bc7…04e04f` : **Proxy Wallet legacy** (Magic Link, créé le 02/02/2026), donc
+**pas de Session Keys** — celles-ci n'existent que sur les Deposit Wallets (à partir du
+04/05/2026). Le bot travaille donc avec la **clé maîtresse**, qui peut retirer les fonds :
+`.env` en `0600`, jamais au dépôt, **jamais dans une couche d'image Docker**.
+
+🔴 **Le SDK accepte n'importe quelle clé pour n'importe quel portefeuille.** Il classe par
+dérivation d'adresse, sans un seul appel à la chaîne, et retombe en silence sur
+`{ signerType: SESSION_KEY, walletType: DEPOSIT_WALLET }` quand rien ne correspond. Or
+`walletType` choisit le **type de signature des ordres** : une mauvaise clé ne lève rien,
+elle signe faux. Et la porte évidente — comparer `client.account.wallet` à l'adresse
+demandée — compare l'entrée à elle-même. **La porte se pose sur `signerType === 'OWNER'`.**
+
+🔴 **Ne jamais appeler `setupTradingApprovals()`.** Son `isFullyApproved: false` vient d'une
+seule chose ici : le pUSD non approuvé à `perpsDepositContract` (`0xDCa4af75…17d2`). L'appeler
+donnerait une autorisation **illimitée sur tout le solde** à un contrat de perps qu'on
+n'utilise pas. Le verdict utile est `sondes/sonde-approbations.mjs`, qui lit la chaîne et ne
+juge que les contrats du CLOB — et ils sont **tous en place**.
 
 Méthode suivie : **enregistrer brut, puis découvrir**. Un parseur écrit contre une doc supposée
 mentirait en silence ; `src/analyser.ts` est écrit contre des trames réelles.
@@ -65,14 +95,30 @@ node src/enregistreur.ts 180             # enregistre 180 s de flux
 node src/analyser.ts donnees/brut-*.jsonl
 ```
 
-## Déploiement (prévu)
+## Déploiement
 
-Sur le **VPS Hostinger de BOLO** (`187.124.169.251`) : conteneur dans le même
-`docker compose`, front de surveillance poussé par `rsync` vers `/var/www/`, CI par le runner
-self-hosted. Tout le montage est décrit dans `C:\bolo\CLAUDE.md` §6.
+Sur le **VPS Hostinger de BOLO** (`187.124.169.251`), en pile **séparée**. Le montage de BOLO
+est décrit dans `C:\bolo\CLAUDE.md` §6 ; celui-ci en reprend la forme sans y toucher.
 
-⚠️ Ce VPS porte la production de BOLO. La clé privée du bot y sera de l'argent liquide sur la
-même machine, et Browserless y consomme du CPU — ce qui se paie en latence. Choix assumé.
+| | |
+|---|---|
+| Dépôt | `github.com/babgtech/ciamcapital`, branche `master` |
+| Registry | `ghcr.io/babgtech/ciamcapital-collecteur`, déployé **par digest** |
+| CI | `.github/workflows/collecteur.yml` |
+| Runner | `actions.runner.babgtech-ciamcapital.ciam-vps` (second runner, `/root/actions-runner-ciam`) |
+| Cible | `/var/www/ciamcapital`, projet compose `ciam` |
+| Santé | `http://127.0.0.1:8091/sante` — **loopback uniquement** |
+
+Le workflow démarre l'image candidate **à côté** de la prod sur le 8092, sans volume monté,
+et attend un `200` sur `/sante`. Comme `/sante` rend **503 tant qu'aucune trame n'est
+arrivée**, un conteneur qui démarre mais ne reçoit rien ne passe pas la porte — et la prod
+reste sur l'ancienne image. Le job vérifie ensuite que `/api/v1/health` de BOLO répond
+toujours : cette pile partage la machine avec une production, on le contrôle au lieu de
+l'espérer.
+
+⚠️ Ce VPS porte la production de BOLO, et Browserless y consomme du CPU — ce qui se paie en
+latence. Choix assumé. **Le collecteur ne lit aucune clé** : il n'y a encore aucun secret sur
+le VPS, et il n'y en aura qu'au déploiement du passeur d'ordres.
 
 ## Ce qu'il reste
 

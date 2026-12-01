@@ -1,0 +1,9 @@
+# Le depot est construit et deploye sur Linux. On fige la fin de ligne en LF
+# dans l arbre ET au checkout : un Dockerfile ou un script en CRLF casse en
+# silence sur Linux, et le poste de travail est sous Windows.
+* text=auto eol=lf
+
+# Binaires : jamais touches.
+*.gz binary
+*.png binary
+*.jpg binary

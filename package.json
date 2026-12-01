@@ -12,10 +12,18 @@
     "sonder:marche": "node sondes/sonde-btc5m.mjs",
     "sonder:ensemble": "node sondes/sonde-ensemble-complet.mjs",
     "sonder:volume": "node sondes/sonde-volume.mjs",
-    "verifier": "tsc --noEmit"
+    "verifier": "tsc --noEmit",
+    "collecter": "node src/collecteur.ts",
+    "connecter": "node sondes/connecter.mjs",
+    "sonder:compte": "node sondes/sonde-compte.mjs",
+    "sonder:approbations": "node sondes/sonde-approbations.mjs"
   },
   "devDependencies": {
-    "typescript": "^5.7.2",
-    "@types/node": "^22.10.2"
+    "@types/node": "^22.10.2",
+    "typescript": "^5.7.2"
+  },
+  "dependencies": {
+    "@polymarket/client": "^0.20.1",
+    "viem": "^2.58.8"
   }
 }

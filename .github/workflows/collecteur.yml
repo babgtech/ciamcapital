@@ -1,0 +1,138 @@
+name: collecteur
+
+# Meme forme que `build-api.yml` de BOLO : construction sur un runner GitHub,
+# image poussee sur GHCR, deploiement sur le runner self-hosted du VPS, et
+# surtout un SMOKE-TEST sur une image candidate AVANT de toucher a la prod.
+# Si le candidat ne recoit pas de trame, la prod reste sur l ancienne image et
+# le job passe au rouge.
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'src/**'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'docker-compose.yml'
+      - '.github/workflows/**'
+  workflow_dispatch:
+
+env:
+  IMAGE: ghcr.io/babgtech/ciamcapital-collecteur
+  CIBLE: /var/www/ciamcapital
+
+concurrency:
+  group: collecteur
+  cancel-in-progress: false
+
+jobs:
+  construire:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      # On deploie PAR DIGEST, jamais par `:latest` : un tag flottant ne dit
+      # pas ce qui tourne, et interdit un retour arriere sur une version sure.
+      digest: ${{ steps.pousser.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: typage
+        run: |
+          npm ci
+          npx tsc --noEmit
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/setup-buildx-action@v3
+
+      - id: pousser
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deployer:
+    needs: construire
+    runs-on: [self-hosted, ciam]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: se connecter a GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+      - name: epingler l image par digest
+        id: img
+        run: echo "ref=${{ env.IMAGE }}@${{ needs.construire.outputs.digest }}" >> "$GITHUB_OUTPUT"
+
+      - name: tirer l image
+        run: docker pull "${{ steps.img.outputs.ref }}"
+
+      # 🔴 LA PORTE. Le candidat tourne A COTE de la prod, sur le 8092, SANS
+      # volume monte (sinon deux collecteurs ecriraient les memes fichiers).
+      # /sante rend 503 tant qu aucune trame n est arrivee : `curl -f` echoue
+      # donc jusqu a ce que le flux morde VRAIMENT. Un conteneur qui demarre
+      # sans rien recevoir ne passe pas.
+      - name: smoke-test du candidat
+        run: |
+          docker rm -f ciam-candidat 2>/dev/null || true
+          docker run -d --name ciam-candidat \
+            -p 127.0.0.1:8092:8091 \
+            "${{ steps.img.outputs.ref }}"
+          ok=0
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8092/sante > /tmp/candidat.json 2>/dev/null; then ok=1; break; fi
+            sleep 3
+          done
+          echo "--- /sante du candidat ---"
+          cat /tmp/candidat.json 2>/dev/null || echo "(aucune reponse saine)"
+          docker logs --tail 40 ciam-candidat || true
+          docker rm -f ciam-candidat >/dev/null 2>&1 || true
+          if [ "$ok" != "1" ]; then
+            echo "::error::le candidat n a jamais rendu /sante en 200 — la prod reste sur l ancienne image"
+            exit 1
+          fi
+
+      - name: deployer
+        run: |
+          mkdir -p "${{ env.CIBLE }}/donnees"
+          cp docker-compose.yml "${{ env.CIBLE }}/docker-compose.yml"
+          printf 'IMAGE=%s\n' "${{ steps.img.outputs.ref }}" > "${{ env.CIBLE }}/.env.image"
+          cd "${{ env.CIBLE }}"
+          # --force-recreate : un `restart` garderait l environnement lu a la
+          # creation du conteneur. C est le piege classique du §6 de BOLO.
+          IMAGE="${{ steps.img.outputs.ref }}" docker compose up -d --force-recreate collecteur
+
+      - name: verifier la prod
+        run: |
+          ok=0
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8091/sante > /tmp/prod.json 2>/dev/null; then ok=1; break; fi
+            sleep 3
+          done
+          echo "--- /sante de la prod ---"
+          cat /tmp/prod.json 2>/dev/null || echo "(aucune reponse saine)"
+          if [ "$ok" != "1" ]; then
+            docker logs --tail 60 ciam-collecteur || true
+            echo "::error::la prod ne rend pas /sante en 200"
+            exit 1
+          fi
+          docker image prune -f --filter "until=168h" || true
+
+      - name: BOLO est-il intact ?
+        # Cette pile partage la machine avec la production de BOLO. On le
+        # verifie explicitement a chaque deploiement plutot que de l esperer.
+        run: |
+          curl -fsS -o /dev/null -w 'bolo /api/v1/health -> %{http_code}\n' http://127.0.0.1:3001/api/v1/health || echo "⚠️ BOLO ne repond pas sur le 3001"

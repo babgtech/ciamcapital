@@ -40,6 +40,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # Epingle Node : `package.json` exige >= 24 (execution native des .ts),
+      # et la version par defaut du runner GitHub peut changer sous nos pieds.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
       - name: typage
         run: |
           npm ci
@@ -67,6 +73,11 @@ jobs:
   deployer:
     needs: construire
     runs-on: [self-hosted, ciam]
+    # `packages: read` est necessaire pour TIRER l image de GHCR : sans lui le
+    # `docker pull` echoue en 403 alors que le build a reussi.
+    permissions:
+      contents: read
+      packages: read
     steps:
       - uses: actions/checkout@v4
 

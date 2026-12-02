@@ -269,7 +269,7 @@ export class Passeur {
     if (!this.plafondLaissePasser(2)) {
       this.compte.bloqueesParPlafond += 1;
       L(`🔴 PLAFOND ATTEINT (${this.plafondParMinute}/min) : rien n est poste.`);
-      const bloque = (j: Jambe): Pose => ({ jambe: j, ok: false, statut: null, ordreId: null, refus: 'plafond_local', message: 'plafond de cadence du passeur' });
+      const bloque = (j: Jambe): Pose => ({ jambe: j, ok: false, statut: null, ordreId: null, refus: 'plafond_local', message: `plafond de cadence du passeur atteint : ${this.plafondParMinute} ordres/min. Il se remet a zero a la minute suivante. S il est atteint, c est que quelque chose reessaie en boucle — ce n est pas le plafond qu il faut lever.` });
       return { aBlanc: false, poses: [bloque(yes), bloque(no)], completes: false, boiteuse: false, rattrapage: null, dureeMs: performance.now() - t0 };
     }
 
@@ -402,7 +402,7 @@ export class Passeur {
     }
     if (!this.plafondLaissePasser(1)) {
       this.compte.bloqueesParPlafond += 1;
-      return { jambe, ok: false, statut: null, ordreId: null, refus: 'plafond_local', message: 'plafond de cadence du passeur' };
+      return { jambe, ok: false, statut: null, ordreId: null, refus: 'plafond_local', message: `plafond de cadence du passeur atteint : ${this.plafondParMinute} ordres/min. Il se remet a zero a la minute suivante. S il est atteint, c est que quelque chose reessaie en boucle — ce n est pas le plafond qu il faut lever.` };
     }
     try {
       // Un ordre limite AU PRIX MAXIMAL acceptable, sans `postOnly` : il croise
@@ -458,7 +458,7 @@ export class Passeur {
     }
     if (!this.plafondLaissePasser(1)) {
       this.compte.bloqueesParPlafond += 1;
-      return { jambe, ok: false, statut: null, ordreId: null, refus: 'plafond_local', message: 'plafond de cadence du passeur' };
+      return { jambe, ok: false, statut: null, ordreId: null, refus: 'plafond_local', message: `plafond de cadence du passeur atteint : ${this.plafondParMinute} ordres/min. Il se remet a zero a la minute suivante. S il est atteint, c est que quelque chose reessaie en boucle — ce n est pas le plafond qu il faut lever.` };
     }
     try {
       const r = await this.client.placeLimitOrder(
@@ -519,7 +519,7 @@ export class Passeur {
     }
     if (!this.plafondLaissePasser(1)) {
       this.compte.bloqueesParPlafond += 1;
-      return { jambe, ok: false, statut: null, ordreId: null, refus: 'plafond_local', message: 'plafond de cadence du passeur', dureeMs: performance.now() - t0 };
+      return { jambe, ok: false, statut: null, ordreId: null, refus: 'plafond_local', message: `plafond de cadence du passeur atteint : ${this.plafondParMinute} ordres/min. Il se remet a zero a la minute suivante. S il est atteint, c est que quelque chose reessaie en boucle — ce n est pas le plafond qu il faut lever.`, dureeMs: performance.now() - t0 };
     }
     try {
       const r = await this.client.postOrder(ordre);

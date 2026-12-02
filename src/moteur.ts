@@ -295,6 +295,58 @@ async function relireReglages(): Promise<void> {
   }
 }
 
+// ═══════════════════════════════════════════════════ LE RECUL APRES UN ECHEC
+//
+// 🔴 CE QUI MANQUAIT, ET C ETAIT UNE TEMPETE DE REESSAIS.
+//
+// Un cycle n est enregistre (`cycles.set` / `tours.set`) qu en cas de SUCCES.
+// Une pose qui echoue ne laisse donc AUCUNE trace, et la boucle de decision —
+// qui tourne toutes les 250 ms — reessaie le meme marche QUATRE FOIS PAR
+// SECONDE. A 2 marches et 2 ordres par tentative : 16 ordres par seconde, soit
+// **960 par minute**. Le plafond dur du passeur (60/min) saturait en moins de
+// quatre secondes, et tout le reste se lisait « plafond de cadence du passeur ».
+//
+// Signale par Raoul le 02/12/2026 : il voyait d abord `exception / exception`
+// — tres probablement le rate limit de Polymarket lui-meme, atteint avant le
+// notre — puis le plafond local. Le plafond a fait son travail : c est la seule
+// raison pour laquelle ca n a pas ete 960 vrais ordres. Mais il n aurait JAMAIS
+// du etre atteint.
+//
+// Le recul est EXPONENTIEL et PAR MARCHE : un marche qui refuse nos ordres
+// refusera probablement le suivant, et insister ne fait que nous faire
+// etrangler par la place.
+const pauses = new Map<string, { jusqua: number; suite: number }>();
+/** Plafond du recul : au-dela, insister n apprend plus rien. */
+const RECUL_MAX_MS = 60_000;
+
+function enPause(slug: string): boolean {
+  const p = pauses.get(slug);
+  return p !== undefined && Date.now() < p.jusqua;
+}
+
+function marquerEchec(slug: string, pourquoi: string): void {
+  const p = pauses.get(slug) ?? { jusqua: 0, suite: 0 };
+  p.suite += 1;
+  const attente = Math.min(RECUL_MAX_MS, 1_000 * 2 ** (p.suite - 1));
+  p.jusqua = Date.now() + attente;
+  pauses.set(slug, p);
+  emettre('ENNUI', `recul sur ${slug.replace('btc-updown-5m-', '')} : ${Math.round(attente / 1000)} s avant un nouvel essai (${p.suite}e echec d affilee) — ${pourquoi}`, {
+    slug,
+    attenteMs: attente,
+    echecsDAffilee: p.suite,
+    pourquoi,
+  });
+  // La table ne doit pas grossir : les marches tournent toutes les 300 s.
+  if (pauses.size > 200) {
+    for (const [s2, v] of pauses) if (Date.now() > v.jusqua + RECUL_MAX_MS) pauses.delete(s2);
+  }
+}
+
+/** Un succes efface le recul : le marche a de nouveau droit aux 250 ms. */
+function marquerSucces(slug: string): void {
+  pauses.delete(slug);
+}
+
 // ═══════════════════════════════════════════════════════════════ la decision
 
 /**
@@ -305,6 +357,8 @@ async function relireReglages(): Promise<void> {
  */
 async function tenterOuvrir(m: Marche): Promise<void> {
   if (cycles.has(m.slug)) return;
+  // 🔴 Le recul AVANT tout le reste : c est lui qui empeche la tempete.
+  if (enPause(m.slug)) return;
   const yes = carnets.connu(m.jetons[0]);
   const no = carnets.connu(m.jetons[1]);
   if (!yes || !no) return;
@@ -376,10 +430,12 @@ async function tenterOuvrir(m: Marche): Promise<void> {
       rattrapage: resultat.rattrapage,
       dureeMs: Math.round(resultat.dureeMs),
     });
+    marquerEchec(m.slug, causes || refus);
     return;
   }
 
   const aBlanc = resultat?.aBlanc ?? true;
+  marquerSucces(m.slug);
   cycles.set(m.slug, {
     slug: m.slug,
     fin: m.fin,
@@ -608,6 +664,7 @@ function meilleureJambe(m: Marche): { jeton: string; cote: 'YES' | 'NO'; carnet:
 
 async function tenterTour(m: Marche): Promise<void> {
   if (tours.has(m.slug)) return;
+  if (enPause(m.slug)) return;
   const t = maintenantPlace();
   if (m.fin - t < reglages.echeanceSortieS) return;
 
@@ -699,6 +756,7 @@ async function tenterTour(m: Marche): Promise<void> {
     if (signe.ordre === null) {
       fileAchat.fermer();
       emettre('ENNUI', `signature de l achat en echec : ${signe.ennui}`, { slug: m.slug });
+      marquerEchec(m.slug, `signature : ${signe.ennui}`);
       return;
     }
     const r = await passeur.posterSigne(signe.ordre, { jeton: j.jeton, cents: centsAchat, parts }, 'ACHAT maker');
@@ -707,7 +765,8 @@ async function tenterTour(m: Marche): Promise<void> {
     aBlanc = r.statut === 'a_blanc';
     if (!ok) {
       fileAchat.fermer();
-      emettre('ACHAT', `REFUSE : ${r.refus ?? r.statut ?? '?'}`, { slug: m.slug, refus: r.refus, message: r.message });
+      emettre('ACHAT', `REFUSE : ${r.refus ?? r.statut ?? '?'}${r.message ? ` — ${r.message}` : ''}`, { slug: m.slug, refus: r.refus, message: r.message });
+      marquerEchec(m.slug, r.message ?? r.refus ?? 'refus sans cause');
       return;
     }
   }
@@ -736,6 +795,7 @@ async function tenterTour(m: Marche): Promise<void> {
     requotes: 0,
     tDernierRequote: Date.now(),
   };
+  marquerSucces(m.slug);
   tours.set(m.slug, leTour);
   if (!aBlanc) bilan.partsEnVol += parts;
 
@@ -1196,12 +1256,77 @@ async function tour(): Promise<void> {
   // 🔴 ET LES DEUX MODES NE TOURNENT JAMAIS ENSEMBLE. Ils se disputeraient le
   // meme carnet et le meme plafond de parts, et le bilan melangerait un gain
   // GARANTI (ensemble complet) avec un gain ESPERE (aller-retour).
+  //
+  // 🔴 ET FERMER PASSE AVANT OUVRIR. Regle de Raoul (02/12/2026) : « quand un
+  // ordre est execute il doit chercher a le closer avant de chercher un autre
+  // cycle ». Deux choses la servent :
+  //
+  //   1. `avancerTours()` / la boucle des cycles tourne AVANT la recherche
+  //      d occasions, dans le meme tour. Deja le cas.
+  //   2. Et tant qu on DETIENT des parts non revendues, on n ouvre RIEN
+  //      ailleurs. Ca manquait : la sortie passait avant l entree sur le MEME
+  //      marche, mais rien n empechait d ouvrir sur le marche B pendant qu une
+  //      position etait nue sur le A — on accumulait des positions a solder au
+  //      lieu d en solder une.
+  //
+  // ⚠️ La regle porte sur l EXPOSITION, pas sur les cycles ouverts : une
+  // cotation posee et non servie n est pas une position et ne bloque rien.
   if (reglages.mode === 'ALLER_RETOUR') {
     await avancerTours();
-    for (const m of marchesSuivis) await tenterTour(m);
+    if (!bloqueParExposition()) for (const m of marchesSuivis) await tenterTour(m);
   } else {
-    for (const m of marchesSuivis) await tenterOuvrir(m);
+    if (!bloqueParExposition()) for (const m of marchesSuivis) await tenterOuvrir(m);
   }
+}
+
+/** Dernier instant ou l on a DIT qu on etait bloque. Evite de le repeter 4x/s. */
+let dernierBlocageDit = 0;
+
+/**
+ * Vrai si l on detient des parts non revendues et que les reglages interdisent
+ * d ouvrir dans cet etat. On le DIT, au plus une fois par 10 s : un bot qui
+ * cesse d ouvrir sans expliquer pourquoi a l air casse.
+ */
+/**
+ * Les parts qu on DETIENT et qui ne sont pas encore soldees, avec leur
+ * provenance. Fonction PURE : elle n emet rien, pour pouvoir etre appelee
+ * depuis la publication de l etat sans y produire d effet de bord.
+ */
+function partsASolder(): { parts: number; ou: string[] } {
+  let parts = 0;
+  const ou: string[] = [];
+  for (const x of tours.values()) {
+    const n = x.achetees - x.vendues;
+    if (n > 0) {
+      parts += n;
+      ou.push(`${x.slug.replace('btc-updown-5m-', '')} ${x.cote} (${n})`);
+    }
+  }
+  // En mode ensembles, une jambe servie seule est exactement la meme situation :
+  // l ECART entre les deux jambes est la part nue.
+  for (const c of cycles.values()) {
+    const n = Math.abs(c.servieYes - c.servieNo);
+    if (n > 0) {
+      parts += n;
+      ou.push(`${c.slug.replace('btc-updown-5m-', '')} (jambe seule, ${n})`);
+    }
+  }
+  return { parts, ou };
+}
+
+function bloqueParExposition(): boolean {
+  if (reglages.ouvrirSiExpose) return false;
+  const { parts, ou } = partsASolder();
+  if (parts === 0) return false;
+
+  if (Date.now() - dernierBlocageDit > 10_000) {
+    dernierBlocageDit = Date.now();
+    emettre('ETAT', `on ne cherche PAS de nouveau cycle : ${parts} part(s) encore a solder — ${ou.join(', ')}`, {
+      partsASolder: parts,
+      ou,
+    });
+  }
+  return true;
 }
 
 // ═══════════════════════════════════════════════════════ le flux de la place
@@ -1537,6 +1662,10 @@ function etatComplet(): Record<string, unknown> {
     },
     marches: vueMarches(),
     cyclesEnVol: cycles.size,
+    // 🔴 Pourquoi le moteur n ouvre rien, le cas echeant. Un bot qui cesse
+    // d ouvrir sans expliquer pourquoi a l air casse.
+    bloqueParExposition: !reglages.ouvrirSiExpose && partsASolder().parts > 0,
+    partsASolder: partsASolder(),
     // ═══ LES ALLERS-RETOURS EN COURS, avec leur latence mesuree saut par saut.
     //
     // 🔴 `reactionMs` est LE chiffre : du remplissage de l achat a la vente

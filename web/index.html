@@ -753,6 +753,20 @@ function peindreReglages(e) {
   c.append(l, elt('p', 'champ__aide',
     'Quand une seule jambe est servie, prendre la jambe opposée supprime le risque de jambe mais coûte les frais takers — 1,25 cent la part à p = 0,50. Décoché, on attend en maker et le risque reste.'));
   grille.append(c);
+
+  // 🔴 La regle « fermer avant d ouvrir », exposee comme un reglage parce
+  // qu elle change le profil de risque : une position a la fois, ou plusieurs.
+  const c2 = elt('div', 'champ');
+  const l2 = elt('label', 'bascule');
+  const i2 = elt('input');
+  i2.type = 'checkbox';
+  i2.name = 'ouvrirSiExpose';
+  i2.checked = r.ouvrirSiExpose === true;
+  i2.addEventListener('input', function () { formTouche = true; });
+  l2.append(i2, elt('span', undefined, 'Ouvrir un nouveau cycle même en étant déjà exposé'));
+  c2.append(l2, elt('p', 'champ__aide',
+    'Décoché (recommandé) : tant qu’on DÉTIENT des parts non revendues, le moteur ne cherche aucun nouveau cycle — il finit de solder d’abord. Coché, il peut accumuler plusieurs positions à solder en même temps. La règle porte sur l’exposition, pas sur les ordres posés : une cotation non servie n’est pas une position et ne bloque rien.'));
+  grille.append(c2);
 }
 
 async function chargerBornes() {
@@ -774,6 +788,7 @@ $('formReglages').addEventListener('submit', async function (ev) {
   const corps = {};
   for (const trio of ORDRE) corps[trio[0]] = Number(champs.get(trio[0]));
   corps.completerEnTaker = champs.get('completerEnTaker') !== null;
+  corps.ouvrirSiExpose = champs.get('ouvrirSiExpose') !== null;
   // 🔴 Le mode ne se devine pas : si aucun bouton n’est coché (ce qui ne doit
   // pas arriver), on renvoie celui en vigueur plutôt que d’en choisir un.
   corps.mode = champs.get('mode') || (dernierEtat && dernierEtat.reglages ? dernierEtat.reglages.mode : 'ENSEMBLES');
@@ -1183,6 +1198,23 @@ function peindre(e) {
     ennuis.push({
       titre: e.reconciliation.orphelins + ' ordre(s) ouvert(s) que le moteur ne reconnaît pas',
       detail: 'Ce sont des cotations VIVANTES sur le compte réel que personne ne surveille : si elles sont servies, la position n’aura aucune coupe. Elles viennent d’une exception à l’envoi, d’un redémarrage, ou d’un ordre posé à la main. Le journal les liste avec leur prix — à annuler à la main si elles ne sont pas voulues.',
+    });
+  }
+  if (e.bloqueParExposition === true) {
+    const p = e.partsASolder || {};
+    ennuis.push({
+      doux: true,
+      titre: 'Aucun nouveau cycle : ' + nb(p.parts, 0) + ' part(s) encore à solder',
+      detail: 'Le moteur finit de solder avant d’ouvrir ailleurs — ' + ((p.ou || []).join(', ') || 'position en cours')
+        + '. C’est voulu : décoche « Ouvrir un nouveau cycle même en étant déjà exposé » pour le changer.',
+    });
+  }
+  const co = e.compteOrdres || {};
+  if (Number(co.bloqueesParPlafond) > 0) {
+    ennuis.push({
+      doux: true,
+      titre: nb(co.bloqueesParPlafond, 0) + ' pose(s) bloquée(s) par le plafond de cadence',
+      detail: 'Le plafond dur du passeur (60 ordres/minute) a été atteint. C’est un garde-fou qui a fait son travail, mais il ne devrait jamais être touché : s’il l’est, quelque chose réessayait en boucle. Le recul exponentiel par marché est là pour ça — regarde les lignes « recul sur … » du journal pour voir quel marché refuse nos ordres, et pourquoi.',
     });
   }
   if (e.passeurPresent === false) {

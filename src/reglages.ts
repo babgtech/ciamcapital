@@ -68,6 +68,22 @@ export type Reglages = {
    */
   spreadCibleCents: number;
   /**
+   * 🔴 OUVRIR UN NOUVEAU CYCLE ALORS QU ON DETIENT DEJA DES PARTS ? Defaut
+   * `false`, et c est une regle de Raoul (2 decembre 2026) : « quand un ordre
+   * est execute il doit chercher a le closer avant de chercher un autre
+   * cycle ».
+   *
+   * Elle est juste, et le code ne l appliquait qu a moitie : la sortie passait
+   * bien avant l entree DANS LE MEME TOUR, mais rien n empechait d ouvrir un
+   * cycle sur le marche B pendant qu une position etait nue sur le marche A.
+   * On accumulait donc des positions a solder au lieu d en solder une.
+   *
+   * ⚠️ La regle porte sur l EXPOSITION, pas sur les cycles ouverts : une
+   * cotation posee et non servie n est pas une position, et n a aucune raison
+   * de bloquer. Ce qui bloque, c est de DETENIR des parts non revendues.
+   */
+  ouvrirSiExpose: boolean;
+  /**
    * 🔴 LE RE-COTAGE : de combien de ticks notre prix peut DERIVER du contact
    * avant qu on annule et qu on repose au bon prix. `0` = jamais (le defaut
    * historique, et c est ce qui faisait echouer le bot).
@@ -163,6 +179,7 @@ export const DEFAUTS: Reglages = {
   // 🔴 1 tick de derive : on repose des que le contact a bouge d un cent.
   // C est le reglage qui fait la difference entre un ordre qui travaille et
   // un ordre abandonne — voir le commentaire du champ.
+  ouvrirSiExpose: false,
   requoterSiDeriveTicks: 1,
   requoterMiniMs: 3_000,
   delaiCoupeMs: 10_000,
@@ -259,7 +276,7 @@ export function valider(brut: unknown): Verdict {
     (sortie as unknown as Record<string, number>)[clef] = n;
   }
 
-  for (const clef of ['completerEnTaker', 'arme'] as const) {
+  for (const clef of ['completerEnTaker', 'ouvrirSiExpose', 'arme'] as const) {
     const v = o[clef];
     if (typeof v !== 'boolean') {
       refus.push(`${clef} : booleen attendu, recu ${JSON.stringify(v)}`);

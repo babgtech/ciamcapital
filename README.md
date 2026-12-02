@@ -185,6 +185,27 @@ correctif déployé semblait « ne rien changer ». Le `location /` porte mainte
 pose l'en-tête même sur le 401). ⚠️ Les quatre en-têtes de sécurité y sont **répétés** : dès
 qu'une `location` porte un `add_header`, elle n'hérite plus d'aucun de ceux du bloc `server`.
 
+🔴 **Et la porte de ce no-cache a d'abord été rouge sur un déploiement SAIN.** `nginx -s reload`
+n'est pas bloquant : il envoie SIGHUP, le maître relit la configuration — en rouvrant au passage
+**tous les certificats des vhosts de BOLO** — puis démarre ses nouveaux workers ; et jusque-là **les
+anciens répondent encore, avec l'ancienne configuration**. La porte, posée juste après le
+rechargement, a donc interrogé la génération précédente : mesuré 13 min plus tard sur la même
+machine et **sans aucun redéploiement**, l'en-tête était bien là.
+
+⚠️ **Et c'est l'autre porte qui l'avait masquée** : celle du `htpasswd` lit un **fichier** à chaque
+requête, donc l'ancien worker lui donne la **même** réponse — seule une porte posée sur la
+**configuration** peut voir cette course. Depuis 013, le no-cache est donc vérifié **en premier**,
+par une attente bornée (30 × 1 s) qui sert de **barrière** : dès qu'elle mord, la génération qui
+répond est la nouvelle, et tout ce qui suit interroge la bonne. Elle n'en est pas plus indulgente
+— si le vhost ne posait pas l'en-tête, **aucune** génération ne le poserait jamais et la boucle
+irait au bout. Un `::warning::` nomme l'attente dès qu'il a fallu plus d'un essai, pour qu'un
+reload qui traîne se voie au lieu d'être absorbé.
+
+**Règle générale** : une assertion qui porte sur ce que dit la **configuration** nginx doit attendre
+que le rechargement ait pris ; une assertion qui porte sur un **fichier** lu à chaque requête
+(`htpasswd`) ou sur un **amont** (`127.0.0.1:8090`) n'a pas ce besoin — et c'est exactement ce qui
+rend la première seule capable de voir la course.
+
 ⚠️ En HTTP le mot de passe voyage en clair, et il n'y a **aucun pare-feu** sur cette machine.
 C'est provisoire, et la suite n'est **plus** « basculer en 443 avec Let's Encrypt » : voir les
 deux sections ci-dessous.

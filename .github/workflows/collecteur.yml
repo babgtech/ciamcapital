@@ -220,6 +220,46 @@ jobs:
           fi
           nginx -s reload
 
+          # 🔴 ET MAINTENANT ON ATTEND QUE LE RECHARGEMENT AIT PRIS, avant
+          # d affirmer quoi que ce soit. `nginx -s reload` N EST PAS BLOQUANT :
+          # il envoie SIGHUP et rend la main. Le maitre relit la config, ROUVRE
+          # TOUS LES CERTIFICATS des vhosts de BOLO, demarre ses nouveaux
+          # workers — et tant qu ils ne sont pas la, les ANCIENS repondent
+          # encore, avec l ANCIENNE config.
+          #
+          # 🔴 C EST CE QUI A MIS 012 AU ROUGE le 02/12/2026 : vhost pose,
+          # `nginx -t` vert, htpasswd vu lisible, et pourtant « pas de
+          # no-cache ». Mesure 13 min plus tard sur la MEME machine, sans aucun
+          # redeploiement : l en-tete etait la. La porte avait interroge la
+          # generation precedente de workers.
+          #
+          # ⚠️ ET VOICI CE QUI L AVAIT MASQUE : la porte du htpasswd, juste en
+          # dessous, lit un FICHIER a chaque requete — l ancien worker lui donne
+          # donc la MEME reponse, et elle ne peut PAS voir la course. Seule une
+          # porte posee sur la CONFIG la voit. C est pour ca que celle-ci passe
+          # EN PREMIER : des qu elle mord, la generation qui repond est la
+          # NOUVELLE, et tout ce qui suit interroge la bonne.
+          #
+          # ⚠️ Et ce n est pas une porte rendue indulgente : si le vhost ne
+          # posait pas l en-tete, AUCUNE generation ne le poserait jamais et la
+          # boucle irait au bout. L attente ne pardonne qu une lenteur, jamais
+          # une absence.
+          entetes=''
+          for essai in $(seq 1 30); do
+            entetes=$(curl -s -D - -o /dev/null http://127.0.0.1:8088/ 2>/dev/null || true)
+            if printf '%s' "$entetes" | grep -qi '^cache-control:.*no-cache'; then
+              [ "$essai" = 1 ] || echo "::warning::le rechargement nginx n a pris effet qu au ${essai}e essai (~$((essai - 1)) s) — ce reload est lent, mais la porte est verte"
+              break
+            fi
+            sleep 1
+          done
+          if ! printf '%s' "$entetes" | grep -qi '^cache-control:.*no-cache'; then
+            echo "::error::la page du 8088 ne porte pas Cache-Control: no-cache apres 30 s d attente — un correctif deploye resterait invisible dans le navigateur"
+            printf '%s\n' "$entetes"
+            exit 1
+          fi
+          echo "page du 8088 : Cache-Control no-cache present"
+
           # 🔴 LA PORTE QUI MANQUAIT. Avec de FAUX identifiants, nginx ouvre
           # vraiment le htpasswd pour y chercher l utilisateur, puis rend
           # 401. Un 500 ici veut donc dire « illisible » — et savoir ca ne
@@ -237,15 +277,6 @@ jobs:
               exit 1
             fi
           fi
-          # 🔴 ET LE no-cache DE LA PAGE, qui se verifie SANS identifiants :
-          # `always` pose l en-tete meme sur le 401. Sans lui, Chrome garde la
-          # page et un correctif deploye reste INVISIBLE dans le navigateur —
-          # vecu le 02/12/2026, une demi-heure a chercher au mauvais endroit.
-          if ! curl -s -D - -o /dev/null http://127.0.0.1:8088/ | grep -qi '^cache-control:.*no-cache'; then
-            echo "::error::la page du 8088 ne porte pas Cache-Control: no-cache — un correctif deploye resterait invisible dans le navigateur"
-            exit 1
-          fi
-          echo "page du 8088 : Cache-Control no-cache present"
           echo "vhost pose et nginx recharge"
 
       # 🔴 LE VHOST DE L API EST CONDITIONNE AU CERTIFICAT, et ce n est pas de

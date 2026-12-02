@@ -527,6 +527,38 @@ jobs:
             echec=1
           fi
 
+          # 🔴 ET LE FLUX DOIT TRAVERSER NGINX SANS ETRE BUFFERISE.
+          #
+          # Le test ci-dessus parle au 8090 EN DIRECT : il ne voit donc pas la
+          # bufferisation de nginx, qui est justement la panne la plus vicieuse
+          # (la route existe, l API pousse, et la page reste vide). On repasse
+          # donc par le vhost public — mais en resolvant le nom vers 127.0.0.1,
+          # pour eprouver NOTRE nginx sans dependre de Cloudflare.
+          #
+          # ⚠️ Saute si le vhost n est pas pose : il ne l est que lorsque le
+          #   certificat Origin existe, et son absence est deja signalee ailleurs.
+          #
+          # 🔴 LE CHEMIN DOIT ETRE CELUI QUE L ETAPE « poser le vhost de l API »
+          #    CREE : `/etc/nginx/sites-enabled/ciamcapital-api`, un LIEN. La
+          #    premiere version de cette porte cherchait `api-ciam.conf`, qui
+          #    n existe pas : elle prenait donc TOUJOURS la branche « saute »,
+          #    et restait verte sans jamais rien eprouver. C est la famille des
+          #    portes qui mentent — une porte doit echouer si on casse ce
+          #    qu elle surveille.
+          if [ -L /etc/nginx/sites-enabled/ciamcapital-api ]; then
+            trames=$(curl -sk --max-time 5 -N \
+              --resolve api.ciamcapital.org:443:127.0.0.1 \
+              -H "Authorization: Bearer $jeton" \
+              https://api.ciamcapital.org/v1/flux 2>/dev/null | grep -c '^event:' || true)
+            echo "GET /v1/flux A TRAVERS nginx -> $trames trame(s) en 5 s"
+            if [ "${trames:-0}" -lt 1 ]; then
+              echo "::error::le flux ne traverse pas nginx (bufferisation ? proxy_read_timeout ?) — la page restera vide depuis Hostinger"
+              echec=1
+            fi
+          else
+            echo "::warning::vhost de l API absent — flux a travers nginx non verifie"
+          fi
+
           [ "$echec" = "0" ] || exit 1
           echo "toutes les routes de la page existent dans cette image."
 

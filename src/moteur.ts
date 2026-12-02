@@ -171,6 +171,67 @@ const bilan = {
 };
 const bilanNet = (): number => bilan.acquisUsdc + bilan.realiseUsdc - bilan.fraisUsdc;
 
+// ═══════════════════════════════════════════════════════════════ LA CAISSE
+//
+// 🔴 POURQUOI ELLE EXISTE. Tout le `bilan` ci-dessus est calcule sur nos prix
+// VISES : `margeViseeCents`, `gainAllerRetourMaker(spread)`, `perteSortieTaker`.
+// C est un MODELE de ce qu on croit avoir fait. Si un remplissage arrive a un
+// autre prix, partiellement, ou pas du tout, le bilan continue d afficher
+// l INTENTION. Question de Raoul le 02/12/2026 : « est-ce qu il garde ma
+// rentabilite en tete ? » — reponse honnete a ce moment-la : il connaissait le
+// spread VISE, pas ce qu il avait encaisse.
+//
+// La caisse ne compte que des FAITS : chaque part reellement remplie, au prix
+// auquel elle l a ete, tel que la place nous le dit. Elle ne peut pas se
+// tromper sur la rentabilite, parce qu elle n a aucune opinion.
+//
+// 🔴 ET ELLE SE NOURRIT DES EVENEMENTS `order`, PAS `trade`. Le payload d un
+// `trade` porte `side` ET `traderSide`, et rien ne dit laquelle des deux est
+// NOTRE cote — or le SIGNE de l argent en depend entierement. Un `order`, lui,
+// est NOTRE ordre : son `side` est le notre, sans ambiguite. On ne devine pas
+// le sens d un flux d argent.
+const caisse = {
+  /** Ce qui est SORTI pour acheter des parts. */
+  achatsUsdc: 0,
+  /** Ce qui est RENTRE en les revendant. */
+  ventesUsdc: 0,
+  /** Frais reellement preleves, lus dans `feeRateBps` des echanges. */
+  fraisUsdc: 0,
+  partsAchetees: 0,
+  partsVendues: 0,
+};
+/**
+ * orderId -> parts DEJA comptees. Le canal `user` renvoie `sizeMatched`
+ * CUMULE a chaque mise a jour : sans ce garde, un ordre rempli en trois fois
+ * compterait trois fois son volume.
+ */
+const remplisComptes = new Map<string, number>();
+
+/** Parts detenues et pas encore revendues, d apres les faits. */
+const inventaire = (): number => caisse.partsAchetees - caisse.partsVendues;
+/**
+ * Le resultat ENCAISSE : ce qui est rentre moins ce qui est sorti, frais
+ * compris. ⚠️ Il est NEGATIF tant qu on detient du stock — normal, on a paye
+ * des parts qu on n a pas encore revendues. C est pour ca que
+ * `valeurInventaire()` est publiee A COTE, et jamais additionnee en silence.
+ */
+const caisseNette = (): number => caisse.ventesUsdc - caisse.achatsUsdc - caisse.fraisUsdc;
+
+/**
+ * Le stock detenu, valorise au meilleur ACHAT du moment : ce qu on en tirerait
+ * en le soldant maintenant, avant frais. `null` si aucun carnet n est
+ * exploitable — on ne valorise pas a l aveugle.
+ */
+function valeurInventaire(): number | null {
+  const n = inventaire();
+  if (n <= 0) return 0;
+  for (const x of tours.values()) {
+    const bid = carnets.connu(x.jeton)?.meilleurAchat() ?? null;
+    if (bid !== null) return enPrix(bid) * n;
+  }
+  return null;
+}
+
 function verifierJour(): void {
   const j = new Date().toISOString().slice(0, 10);
   if (j === bilan.jour) return;
@@ -769,10 +830,15 @@ async function surRemplissageAchat(t: Tour, servies: number): Promise<void> {
  * C est acceptable ici precisement parce qu on etait de toute facon loin d etre
  * servi (600 a 900 parts de profondeur mesurees).
  */
-async function recoterSiBesoin(x: Tour): Promise<boolean> {
-  if (reglages.requoterSiDeriveTicks <= 0) return false;
+async function recoterSiBesoin(x: Tour, force = false): Promise<boolean> {
+  // 🔴 `force` sert la RECONCILIATION : un ordre DISPARU doit etre repose quel
+  // que soit le reglage de re-cotage. Sans ca, `requoterSiDeriveTicks: 0`
+  // laisserait le bot sans aucune cotation jusqu a ce que le marche bouge d un
+  // cent — ce qui peut ne jamais arriver. Le probleme n est pas le prix la,
+  // c est qu il n y a plus d ordre.
+  if (!force && reglages.requoterSiDeriveTicks <= 0) return false;
   if (x.achetees > 0) return false;
-  if (Date.now() - x.tDernierRequote < reglages.requoterMiniMs) return false;
+  if (!force && Date.now() - x.tDernierRequote < reglages.requoterMiniMs) return false;
 
   const carnet = carnets.connu(x.jeton);
   if (!carnet || !carnet.exploitable()) return false;
@@ -782,7 +848,7 @@ async function recoterSiBesoin(x: Tour): Promise<boolean> {
 
   const cible = bid - reglages.decalageTicks;
   const derive = Math.abs(cible - x.centsAchat);
-  if (derive < reglages.requoterSiDeriveTicks) return false;
+  if (!force && derive < reglages.requoterSiDeriveTicks) return false;
 
   // Le prix neuf doit tenir dans l ecart, exactement comme a l ouverture :
   // sinon on remplacerait un ordre hors marche par un autre ordre hors marche.
@@ -841,8 +907,83 @@ async function recoterSiBesoin(x: Tour): Promise<boolean> {
   return true;
 }
 
+/**
+ * 🔴 LA RECONCILIATION. Le moteur doit VERIFIER que ses ordres existent encore,
+ * pas le supposer.
+ *
+ * Defaut trouve le 02/12/2026, signale par Raoul (« quand ses ordres sont
+ * oublies il ne requote pas ») : `ordresOuverts()` n etait appele QU UNE FOIS,
+ * au demarrage. Si la place laissait tomber une de nos cotations — annulation
+ * cote venue, fin de marche, perte de session — le moteur restait persuade
+ * d etre en file et attendait son echeance. Sans erreur et sans trace : juste
+ * un bot qui ne fait plus rien et qui a l air occupe.
+ *
+ * On compare donc notre croyance aux ordres que la PLACE declare.
+ *
+ * ⚠️ `listOpenOrders` est une lecture SIGNEE : on ne la fait pas a 250 ms. La
+ * periode est volontairement lente — un ordre disparu ne devient pas plus
+ * grave en 5 secondes, et marteler la place nous ferait plafonner.
+ */
+let derniereReconciliation = 0;
+const PERIODE_RECONCILIATION_MS = Number(process.env.PERIODE_RECONCILIATION_MS ?? 5_000);
+let reconciliations = 0;
+let ordresDisparus = 0;
+
+async function reconcilier(): Promise<void> {
+  if (!passeur || !peutAgir()) return;
+  if (Date.now() - derniereReconciliation < PERIODE_RECONCILIATION_MS) return;
+  derniereReconciliation = Date.now();
+
+  let ouverts;
+  try {
+    ouverts = await passeur.ordresOuverts();
+  } catch (e) {
+    emettre('ENNUI', `reconciliation impossible : ${e instanceof Error ? e.message : String(e)} — on ne sait plus si nos ordres vivent`);
+    return;
+  }
+  reconciliations += 1;
+  // Index par jeton+prix : c est ainsi que le moteur identifie ses cotations.
+  const vus = new Set(ouverts.map((o) => `${o.jeton}@${o.cents}`));
+
+  for (const x of tours.values()) {
+    if (x.aBlanc) continue;
+
+    // La cotation d ACHAT, attendue tant que rien n est servi.
+    if (x.achetees === 0 && !vus.has(`${x.jeton}@${x.centsAchat}`)) {
+      ordresDisparus += 1;
+      emettre('ENNUI', `🔴 notre ACHAT ${x.parts}@${enPrix(x.centsAchat)} sur ${x.slug.replace('btc-updown-5m-', '')} a DISPARU du carnet de la place — on repose au contact`, {
+        slug: x.slug,
+        prix: enPrix(x.centsAchat),
+        ordresOuvertsVus: ouverts.length,
+      });
+      // 🔴 `force: true` : on repose MEME si le prix n a pas derive et meme si
+      // le re-cotage est desactive. Ici le probleme n est pas le prix, c est
+      // l absence d ordre.
+      await recoterSiBesoin(x, true);
+      continue;
+    }
+
+    // La cotation de VENTE, attendue des qu on detient des parts non vendues.
+    const detenues = x.achetees - x.vendues;
+    if (detenues > 0 && x.couvertes > 0 && !vus.has(`${x.jeton}@${x.centsVente}`)) {
+      ordresDisparus += 1;
+      // 🔴 On ne repose PAS la vente a l aveugle. Si elle a disparu alors qu on
+      // detient du stock, on ne sait pas POURQUOI — et re-poster pourrait
+      // vendre deux fois les memes parts si elle avait en fait ete remplie
+      // sans qu on l ait vu. La coupe dure s en charge : c est son role.
+      emettre('ENNUI', `🔴 notre VENTE de ${detenues} parts @${enPrix(x.centsVente)} a DISPARU — ces parts sont NUES, la coupe dure les soldera`, {
+        slug: x.slug,
+        prix: enPrix(x.centsVente),
+        parts: detenues,
+      });
+      x.couvertes = x.vendues;
+    }
+  }
+}
+
 async function avancerTours(): Promise<void> {
   const t = maintenantPlace();
+  await reconcilier();
   for (const x of [...tours.values()]) {
     // Le re-cotage d abord : il ne concerne que les ordres dont rien n a ete
     // servi, et il doit arriver AVANT qu on juge de l echeance.
@@ -1153,6 +1294,33 @@ async function suivreNosOrdres(p: Passeur): Promise<void> {
           const jeton = String(pay['assetId'] ?? '');
           const servie = Number(pay['sizeMatched'] ?? 0);
           const prix = Number(pay['price'] ?? 0);
+
+          // 🔴 LA CAISSE, SUR DES FAITS. `sizeMatched` est CUMULE : on ne
+          // compte que le DELTA depuis la derniere fois, sinon un ordre rempli
+          // en trois fois compterait trois fois son volume. Et `side` vient
+          // d un `order`, donc c est NOTRE cote — pas une devinette.
+          const idOrdre = String(pay['id'] ?? '');
+          const notreCote = String(pay['side'] ?? '');
+          if (idOrdre && Number.isFinite(servie) && Number.isFinite(prix) && prix > 0) {
+            const deja = remplisComptes.get(idOrdre) ?? 0;
+            const delta = servie - deja;
+            if (delta > 0) {
+              remplisComptes.set(idOrdre, servie);
+              if (notreCote === 'BUY') {
+                caisse.achatsUsdc += delta * prix;
+                caisse.partsAchetees += delta;
+              } else if (notreCote === 'SELL') {
+                caisse.ventesUsdc += delta * prix;
+                caisse.partsVendues += delta;
+              } else {
+                // 🔴 Une cote qu on ne sait pas lire ne doit PAS entrer dans la
+                // caisse : on prefere un trou visible a un chiffre faux.
+                emettre('ENNUI', `remplissage de cote inconnue (« ${notreCote} ») sur ${delta} parts a ${prix} — NON compte dans la caisse`, { idOrdre, cote: notreCote, delta, prix });
+              }
+            }
+            // La table ne doit pas grossir indefiniment.
+            if (remplisComptes.size > 2000) remplisComptes.clear();
+          }
           for (const c of cycles.values()) {
             if (c.aBlanc) continue;
             if (c.jetonYes === jeton && Math.round(prix * 100) === c.centsYes) {
@@ -1207,6 +1375,8 @@ async function suivreNosOrdres(p: Passeur): Promise<void> {
           // `0,05 × p × (1 − p)` est notre modele ; ceci est la facture.
           const frais = Number.isFinite(bps) ? (bps / 10_000) * prix * taille : 0;
           bilan.fraisUsdc += frais;
+          // Les frais n ont pas de cote : ils sortent, point. Pas d ambiguite ici.
+          caisse.fraisUsdc += frais;
           if (cote === 'MAKER' && bps > 0) {
             emettre('ENNUI', `🔴 un echange MAKER porte ${bps} bps de frais — la doc dit que le maker ne paie rien.`, { bps, prix, taille });
           }
@@ -1294,6 +1464,27 @@ function etatComplet(): Record<string, unknown> {
     passeurArme: passeur?.arme ?? false,
     compteOrdres: passeur?.compte ?? null,
     flux: { trames, silenceMs, reconnexions, carnets: carnets.taille, vivant: silenceMs !== null && silenceMs < 10_000 },
+    // 🔴 Ce que le bot a VERIFIE, et ce qu il a trouve manquant. Un compteur
+    // d ordres disparus qui monte dit que la place laisse tomber nos cotations.
+    reconciliation: { tours: reconciliations, ordresDisparus, periodeMs: PERIODE_RECONCILIATION_MS },
+    // 🔴 LA CAISSE, A COTE DU BILAN ET JAMAIS FONDUE DEDANS. Le bilan dit ce
+    // qu on CROYAIT faire (prix vises) ; la caisse dit ce qui est reellement
+    // entre et sorti. Quand les deux divergent, c est la caisse qui a raison,
+    // et l ecart est l information la plus utile de la page.
+    caisse: {
+      ...caisse,
+      achatsUsdc: Number(caisse.achatsUsdc.toFixed(4)),
+      ventesUsdc: Number(caisse.ventesUsdc.toFixed(4)),
+      fraisUsdc: Number(caisse.fraisUsdc.toFixed(4)),
+      inventaireParts: inventaire(),
+      valeurInventaireUsdc: valeurInventaire() === null ? null : Number((valeurInventaire() as number).toFixed(4)),
+      encaisseUsdc: Number(caisseNette().toFixed(4)),
+      // Resultat tout compris : encaisse + ce que vaut le stock restant.
+      resultatAvecStockUsdc: valeurInventaire() === null ? null : Number((caisseNette() + (valeurInventaire() as number)).toFixed(4)),
+      // 🔴 L ECART entre le modele et les faits. S il n est pas quasi nul, le
+      // bilan ment quelque part et il faut savoir ou.
+      ecartAvecBilanUsdc: valeurInventaire() === null ? null : Number((caisseNette() + (valeurInventaire() as number) - bilanNet()).toFixed(4)),
+    },
     bilan: {
       ...bilan,
       netUsdc: Number(bilanNet().toFixed(4)),

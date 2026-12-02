@@ -605,9 +605,23 @@ function peindreBilan(e) {
     if (note) c.append(elt('p', 'tuile__note', note));
     hote.append(c);
   }
+  // 🔴 LA CAISSE D ABORD, LE MODELE ENSUITE. La caisse ne compte que des faits :
+  // chaque part reellement remplie, au prix auquel elle l a ete. Le « bilan »
+  // en dessous est calcule sur nos prix VISES — c est une intention. Quand les
+  // deux divergent, c est la caisse qui a raison.
+  const k = e.caisse || {};
+  const res = k.resultatAvecStockUsdc;
+  tuile('RÉSULTAT RÉEL', usd(res), vide(res) ? '' : res >= 0 ? 'tuile__valeur--gain' : 'tuile__valeur--perte',
+    'encaissé ' + usd(k.encaisseUsdc) + ' + stock ' + usd(k.valeurInventaireUsdc) + ' — mesuré sur les remplissages, pas calculé');
+  tuile('stock détenu', nb(k.inventaireParts, 0) + ' parts', Number(k.inventaireParts) > 0 ? 'tuile__valeur--or' : '',
+    vide(k.valeurInventaireUsdc) ? 'carnet illisible, non valorisé' : 'valorisé au meilleur achat : ' + usd(k.valeurInventaireUsdc));
+  tuile('acheté / revendu', usd(-Math.abs(Number(k.achatsUsdc || 0))) + ' / ' + usd(k.ventesUsdc), '',
+    nb(k.partsAchetees, 0) + ' parts achetées, ' + nb(k.partsVendues, 0) + ' revendues');
+
   const net = b.netUsdc;
-  tuile('net du jour', usd(net), vide(net) ? '' : net >= 0 ? 'tuile__valeur--gain' : 'tuile__valeur--perte',
-    'acquis + réalisé − frais');
+  tuile('bilan modélisé', usd(net), vide(net) ? '' : net >= 0 ? 'tuile__valeur--gain' : 'tuile__valeur--perte',
+    'acquis + réalisé − frais, sur les prix VISÉS'
+    + (vide(k.ecartAvecBilanUsdc) ? '' : ' · écart avec le réel : ' + usd(k.ecartAvecBilanUsdc)));
   tuile('acquis, verrouillé', usd(b.acquisUsdc), 'tuile__valeur--or',
     nb(b.ensemblesComplets, 0) + ' paires complètes — un ensemble paie 1,00 $ quoi qu’il arrive');
   tuile('réalisé sur jambes', usd(b.realiseUsdc), Number(b.realiseUsdc) < 0 ? 'tuile__valeur--perte' : '',
@@ -1149,7 +1163,11 @@ function peindre(e) {
     'flux de la place ' + (f.vivant ? 'vivant' : 'MUET') + ' · ' + nb(f.trames, 0) + ' trames · silence '
     + (vide(f.silenceMs) ? TIRET : Math.round(f.silenceMs) + ' ms')
     + ' · ' + nb(f.carnets, 0) + ' carnet(s) · ' + nb(f.reconnexions, 0) + ' reconnexion(s)'
-    + ' · état daté de ' + String(e.horodatage || '').slice(11, 19);
+    + ' · état daté de ' + String(e.horodatage || '').slice(11, 19)
+    + (e.reconciliation
+        ? ' · ' + nb(e.reconciliation.tours, 0) + ' réconciliation(s), '
+          + nb(e.reconciliation.ordresDisparus, 0) + ' ordre(s) disparu(s) et reposé(s)'
+        : '');
 
   const ennuis = [];
   if (e.ennuiReglages) ennuis.push({ titre: 'Réglages', detail: e.ennuiReglages });

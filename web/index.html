@@ -472,6 +472,21 @@ async function relire() {
     if (CFG.jetonRequis) opts.headers['Authorization'] = 'Bearer ' + litJeton();
     const r = await fetch(base + CFG.chemin + '?' + Date.now(), opts);
     if (r.status === 401) {
+      // 🔴 SERVIE PAR LE VPS, LA PAGE NE DOIT RIEN DEMANDER. C'est le relais
+      // nginx qui porte le jeton, côté serveur ; `relire()` n'envoie aucun
+      // en-tête ici (`if (CFG.jetonRequis)` plus haut). Afficher le formulaire
+      // serait réclamer à la personne devant l'écran quelque chose qui ne sera
+      // JAMAIS envoyé — et son message lui dirait en plus, à tort, que la page
+      // vient de Hostinger. Arrivé le 02/12/2026 : `ciam-jeton.conf` ne
+      // correspondait plus au jeton de l'API, et la page accusait l'utilisateur
+      // d'une panne de serveur.
+      //
+      // ⚠️ Ce message ne nomme PAS la variable d'environnement du jeton : le
+      // constructeur du dist relit les octets produits et refuse de livrer une
+      // page qui la contient. Il a refusé la première version de cette ligne.
+      if (!CFG.jetonRequis) {
+        throw new Error('401 — le relais nginx n’a pas de jeton valide (ciam-jeton.conf, sur le VPS)');
+      }
       ecritJeton('');
       demanderJeton('Jeton refusé par l’API.');
       return;

@@ -160,6 +160,32 @@ jobs:
           # fichier manque. On pose un vide : l API rendra 401, ce qui se voit,
           # au lieu de bloquer tout le deploiement.
           [ -f /etc/nginx/ciam-jeton.conf ] || { : > /etc/nginx/ciam-jeton.conf; echo "::warning::/etc/nginx/ciam-jeton.conf cree VIDE — /etat.json rendra 401 jusqu a ce qu un jeton y soit pose"; }
+          # 🔴 ET SON CONTENU SE DERIVE DE `secrets.env`, A CHAQUE DEPLOIEMENT.
+          # Le 02/12/2026 ce fichier datait du 1er et ne correspondait PLUS a
+          # `API_JETON` : le relais rendait 401, et la page du 8088 reclamait
+          # alors un jeton a la personne devant l ecran — pour une panne de
+          # serveur.
+          #
+          # ⚠️ Ce n est pas « la CI fabrique un secret » : elle n en invente
+          # aucun. Elle PROPAGE celui qui vit deja dans secrets.env, et qu elle
+          # lit de toute facon pour la verification authentifiee plus bas. C est
+          # ce qui empeche les deux de diverger en silence.
+          jeton=$(grep -E '^API_JETON=' "${{ env.CIBLE }}/secrets.env" 2>/dev/null | cut -d= -f2-)
+          if [ -z "$jeton" ]; then
+            echo "::warning::API_JETON absent de secrets.env — le relais /etat.json restera en 401"
+          elif printf '%s' "$jeton" | grep -q '[$"]'; then
+            # nginx lirait `$x` comme une VARIABLE dans la valeur de l en-tete :
+            # `nginx -t` echouerait sur « unknown variable », et ferait un retour
+            # arriere a CHAQUE deploiement.
+            echo "::warning::API_JETON contient un \$ ou un guillemet — resynchronisation sautee ; regenerer le jeton sans ces caracteres"
+          else
+            attendu="proxy_set_header Authorization \"Bearer $jeton\";"
+            if [ "$(cat /etc/nginx/ciam-jeton.conf 2>/dev/null)" != "$attendu" ]; then
+              printf '%s\n' "$attendu" > /etc/nginx/ciam-jeton.conf
+              chmod 640 /etc/nginx/ciam-jeton.conf
+              echo "::warning::/etc/nginx/ciam-jeton.conf resynchronise sur API_JETON (le relais rendait 401)"
+            fi
+          fi
           cible=/etc/nginx/sites-available/ciamcapital
           lien=/etc/nginx/sites-enabled/ciamcapital
           sauve=/tmp/ciam-vhost-precedent

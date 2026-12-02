@@ -158,6 +158,25 @@ fichier** : une sonde non authentifiée est donc verte sur une page morte. La po
 un **500** y signifie « illisible », et le savoir ne demande aucun mot de passe. La CI pose
 cette porte, et répare les droits à chaque déploiement.
 
+🔴 **Le jeton du relais se DÉRIVE de `secrets.env`, il ne se tape pas.** Le 2 décembre 2026,
+`/etc/nginx/ciam-jeton.conf` datait de la veille et ne correspondait plus à `API_JETON` : le
+relais rendait **401**, et la page — qui se croyait alors servie par Hostinger — réclamait un
+jeton à la personne devant l'écran **pour une panne de serveur**. Deux corrections : la CI
+resynchronise ce fichier à chaque déploiement (elle n'invente aucun secret, elle propage celui
+qui existe déjà), et la page **ne demande plus rien** quand `jetonRequis` est `false` — elle dit
+« le relais nginx n'a pas de jeton valide ». À la main, si besoin :
+
+```sh
+printf 'proxy_set_header Authorization "Bearer %s";\n' \
+  "$(grep -E '^API_JETON=' /var/www/ciamcapital/secrets.env | cut -d= -f2-)" \
+  > /etc/nginx/ciam-jeton.conf
+chmod 640 /etc/nginx/ciam-jeton.conf && nginx -t && nginx -s reload
+```
+
+⚠️ Celui-ci **exige un reload** — un `include` est lu au chargement de la configuration, à
+l'inverse du `htpasswd`, ouvert à chaque requête. Et un `$` dans le jeton ferait lire une
+**variable** à nginx : `nginx -t` échouerait sur « unknown variable ».
+
 ⚠️ En HTTP le mot de passe voyage en clair, et il n'y a **aucun pare-feu** sur cette machine.
 C'est provisoire, et la suite n'est **plus** « basculer en 443 avec Let's Encrypt » : voir les
 deux sections ci-dessous.

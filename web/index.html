@@ -4,522 +4,1191 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex, nofollow, noarchive">
-<title>CIAM Capital — état</title>
+<title>CIAM Capital — moteur</title>
+
+<!--
+  LE TABLEAU DE BORD DU MOTEUR. Page autonome, aucune dependance, aucun secret.
+
+  🔴 TOUT EST LIVE, et pas par sondage. Le moteur pousse son etat complet
+  chaque seconde ET chaque evenement a l instant ou il arrive, en SSE sur
+  /v1/flux. Seul le bloc « Compte » vient du cache lent de l API (solde,
+  bilan de la place, portes), parce qu il coute plusieurs secondes a relever.
+
+  🔴 MAIS `EventSource` NE SAIT PAS ENVOYER D EN-TETE `Authorization`. L API
+  exige un jeton Bearer, et le mettre dans l URL est EXCLU : il finirait dans
+  les journaux de nginx, dans ceux de Cloudflare et dans l historique du
+  navigateur. Le flux est donc lu en `fetch` + `ReadableStream`, avec un petit
+  parseur SSE ecrit ici. C est pour ca que cette page ne ressemble pas a un
+  exemple d EventSource — et il ne faut pas la « simplifier » dans ce sens.
+
+  🔴 AUCUNE COULEUR EN DUR. Tout passe par les jetons --canvas … --warning,
+  reprise exacte de `packages/shared/src/theme.ts` de yerbatsede, qui fait foi.
+  (`design-system.md` decrit l ANCIENNE identite — serif et or — tranchee le
+  1er octobre 2026 en faveur de celle-ci.)
+
+  🔴 AUCUN EMOJI A L ECRAN. Les textes publies par le moteur en portent — ils
+  sont utiles dans les journaux du serveur — et la page les RETIRE : la gravite
+  est portee par la couleur de la ligne. Les icones sont des SVG inline.
+-->
+
 <style>
-  /* Page servie par le nginx du VPS, pas un artefact : on assume le sombre. */
-  :root {
-    --fond: #0b0f14;
-    --panneau: #121823;
-    --panneau-haut: #1a2230;
-    --filet: #222d3d;
-    --texte: #e6edf5;
-    --discret: #8b9bb0;
-    --vert: #3ddc91;
-    --vert-fond: #0f2a1f;
-    --rouge: #ff6b6b;
-    --rouge-fond: #2c1418;
-    --ambre: #ffc34d;
-    --bleu: #5aa9ff;
-    --mono: ui-monospace, "SF Mono", "Cascadia Mono", Menlo, Consolas, monospace;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0; padding: 20px;
-    background: var(--fond); color: var(--texte);
-    font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
-    -webkit-font-smoothing: antialiased;
-  }
-  .page { max-width: 1180px; margin: 0 auto; }
+/* ════════════════════════════════════════════════════════════ les jetons
+   Registre neo-banque yerbatsede. Canvas vert profond, jamais noir, jamais
+   gris neutre. Le lime est RARE, donc fort : il ne dit qu une chose ici —
+   le moteur engage de l argent. */
+:root {
+  --canvas: #0B2B1D;
+  --canvas-raised: #123B29;
+  --canvas-high: #184B33;
+  --line: #1D4F38;
+  --line-strong: #2A6647;
 
-  header { display: flex; flex-wrap: wrap; align-items: baseline; gap: 12px; margin-bottom: 18px; }
-  h1 { font-size: 19px; font-weight: 650; margin: 0; letter-spacing: -0.01em; }
-  h1 span { color: var(--discret); font-weight: 400; }
-  .quand { margin-left: auto; font: 12px/1 var(--mono); color: var(--discret); }
+  --on-canvas: #FFFFFF;
+  --soft: #CFE0D5;
+  --mute: #A8BFB0;
 
-  /* ---- la banniere d etat : le seul element qu on doit pouvoir lire de loin */
-  .verdict {
-    border: 1px solid var(--filet); border-radius: 12px;
-    padding: 18px 20px; margin-bottom: 16px;
-    display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
-  }
-  .verdict.ok { background: var(--vert-fond); border-color: #1d5a40; }
-  .verdict.ko { background: var(--rouge-fond); border-color: #6b2730; }
-  .verdict .pastille { width: 12px; height: 12px; border-radius: 50%; flex: none; }
-  .verdict.ok .pastille { background: var(--vert); box-shadow: 0 0 0 4px #3ddc9122; }
-  .verdict.ko .pastille { background: var(--rouge); box-shadow: 0 0 0 4px #ff6b6b22; }
-  .verdict .mot { font-size: 20px; font-weight: 650; letter-spacing: -0.01em; }
-  .verdict.ok .mot { color: var(--vert); }
-  .verdict.ko .mot { color: var(--rouge); }
-  .verdict .pourquoi { color: var(--discret); font-size: 13px; }
+  /* 🔴 Rien de clair sur le lime : du blanc dessus donne 1.29:1. Tout ce qui
+     s y pose est en --on-lime, et le survol ASSOMBRIT vers --lime-deep ;
+     l eclaircir casserait le contraste du texte. */
+  --lime: #C8F24C;
+  --lime-deep: #AEDC28;
+  --on-lime: #0B2B1D;
 
-  /* ---- un avertissement de peremption : une page qui montre du vieux sans le
-         dire est le pire des mensonges */
-  .perime {
-    background: #3a2a00; border: 1px solid var(--ambre); color: var(--ambre);
-    border-radius: 10px; padding: 12px 16px; margin-bottom: 16px; font-size: 14px;
-  }
-  .perime[hidden] { display: none; }
+  --gold: #F2C230;
+  --on-gold: #0B2B1D;
 
-  .grille { display: grid; gap: 14px; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); margin-bottom: 14px; }
-  .bloc { background: var(--panneau); border: 1px solid var(--filet); border-radius: 12px; padding: 16px; }
-  .bloc h2 {
-    font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em;
-    color: var(--discret); margin: 0 0 12px; font-weight: 600;
-  }
+  --success: #38A169;
+  --error: #E53E3E;
+  --warning: #F0A500;
 
-  .portes { display: grid; gap: 8px; }
-  .porte { display: flex; align-items: baseline; gap: 10px; font-size: 14px; }
-  .porte .p { width: 8px; height: 8px; border-radius: 50%; flex: none; margin-top: 6px; }
-  .porte.ok .p { background: var(--vert); }
-  .porte.ko .p { background: var(--rouge); }
-  .porte .nom { flex: none; min-width: 164px; }
-  .porte .det { color: var(--discret); font: 12px/1.5 var(--mono); }
-  .porte.ko .det { color: var(--rouge); }
+  /* Rayons plus genereux qu un back-office : c est ce qui distingue une
+     interface neo-banque. Les controles restent a 14. */
+  --r-control: 14px;
+  --r-card: 20px;
+  --r-card-lg: 28px;
+  --r-pill: 999px;
 
-  .chiffres { display: grid; gap: 2px 18px; grid-template-columns: 1fr auto; font-size: 14px; }
-  .chiffres dt { color: var(--discret); }
-  .chiffres dd { margin: 0; font: 14px/1.5 var(--mono); text-align: right; }
-  .chiffres dd.gros { font-size: 20px; font-weight: 600; }
-  .pos { color: var(--vert); }
-  .neg { color: var(--rouge); }
+  /* Base 4. Jamais 14 ni 18. */
+  --g-xs: 8px;  --g-sm: 12px; --g-md: 16px; --g-lg: 20px;
+  --g-xl: 24px; --g-2xl: 32px; --g-3xl: 48px; --g-4xl: 64px;
 
-  /* ---- les marches : une ligne par marche, scrollable sur petit ecran */
-  .defile { overflow-x: auto; }
-  table { border-collapse: collapse; width: 100%; font-size: 13px; min-width: 620px; }
-  th, td { text-align: right; padding: 7px 10px; border-bottom: 1px solid var(--filet); white-space: nowrap; }
-  th {
-    color: var(--discret); font-size: 10px; text-transform: uppercase;
-    letter-spacing: 0.06em; font-weight: 600; border-bottom-color: var(--panneau-haut);
-  }
-  th:first-child, td:first-child { text-align: left; }
-  td { font-family: var(--mono); }
-  td.nom { font-family: inherit; }
-  tr:last-child td { border-bottom: none; }
+  /* ⚠️ Aucune police tierce en hotlink : une requete vers un CDN de polices
+     transmet l IP de chaque visiteur a un tiers. Piles systeme. */
+  --sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Arial, sans-serif;
+  --mono: ui-monospace, 'SF Mono', 'Cascadia Mono', Menlo, Consolas, monospace;
 
-  /* ---- l histogramme de la marge, en cents : des barres dessinees en CSS */
-  .histo { display: flex; align-items: flex-end; gap: 2px; height: 30px; }
-  .histo i {
-    display: block; width: 7px; background: var(--bleu); border-radius: 1px 1px 0 0;
-    min-height: 2px; opacity: 0.85;
-  }
-  .histo i.chaud { background: var(--ambre); }
-  .legende { font: 10px/1 var(--mono); color: var(--discret); margin-top: 4px; }
+  --micro: 200ms;
+  --ease: cubic-bezier(0.16, 1, 0.3, 1);
+}
 
-  .regle { font-size: 14px; color: var(--texte); margin: 0 0 10px; }
-  .note { font-size: 13px; color: var(--discret); margin: 10px 0 0; }
-  .etiquette {
-    display: inline-block; padding: 2px 8px; border-radius: 4px;
-    font: 600 10px/1.6 var(--mono); text-transform: uppercase; letter-spacing: 0.06em;
-  }
-  .etiquette.non { background: var(--rouge-fond); color: var(--rouge); border: 1px solid #6b2730; }
-  .etiquette.oui { background: var(--vert-fond); color: var(--vert); border: 1px solid #1d5a40; }
+* { box-sizing: border-box; }
+html { -webkit-text-size-adjust: 100%; }
+body {
+  margin: 0;
+  /* Fond peint explicitement : un body transparent emprunterait celui de l hote. */
+  background: var(--canvas);
+  color: var(--on-canvas);
+  font: 400 16px/1.6 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  /* 🔴 Sur TOUT montant. Sans ca les chiffres dansent a chaque mise a jour —
+     et ici ils changent chaque seconde. */
+  font-variant-numeric: tabular-nums;
+}
+h1, h2 { margin: 0; font-weight: 550; letter-spacing: -0.02em; }
 
-  .ennuis { background: var(--rouge-fond); border-color: #6b2730; }
-  .ennuis[hidden] { display: none; }
-  .ennuis ul { margin: 0; padding-left: 18px; }
-  .ennuis li { font: 12px/1.6 var(--mono); color: var(--rouge); }
+.evitement {
+  position: absolute; left: -9999px; top: 0; z-index: 10;
+  background: var(--lime); color: var(--on-lime);
+  padding: var(--g-sm) var(--g-md); border-radius: var(--r-control);
+}
+.evitement:focus { left: var(--g-md); top: var(--g-md); }
+:focus-visible { outline: 2px solid var(--lime); outline-offset: 2px; border-radius: 4px; }
 
-  footer { color: var(--discret); font-size: 12px; margin-top: 18px; }
-  code { font: 12px var(--mono); color: var(--discret); }
-  footer button {
-    background: none; border: none; color: var(--bleu); cursor: pointer;
-    font: inherit; text-decoration: underline; padding: 0;
-  }
+.coque { max-width: 1240px; margin: 0 auto; padding: var(--g-xl) var(--g-md) var(--g-4xl); }
 
-  /* ---- la demande de jeton, seulement hors VPS */
-  .voile {
-    position: fixed; inset: 0; background: #0b0f14ee;
-    display: grid; place-items: center; padding: 20px; z-index: 10;
-  }
-  .voile[hidden] { display: none; }
-  .demande { max-width: 420px; width: 100%; }
-  .demande input {
-    width: 100%; padding: 10px 12px; margin-bottom: 10px;
-    background: var(--fond); color: var(--texte);
-    border: 1px solid var(--filet); border-radius: 8px;
-    font: 14px var(--mono);
-  }
-  .demande input:focus-visible { outline: 2px solid var(--bleu); outline-offset: 1px; }
-  .demande button {
-    width: 100%; padding: 10px; border-radius: 8px; cursor: pointer;
-    background: var(--bleu); color: #04121f; border: none;
-    font: 600 14px/1 system-ui, sans-serif;
-  }
-  .demande .note[hidden] { display: none; }
-  #erreurJeton { color: var(--rouge); }
-  @media (max-width: 560px) { body { padding: 12px; } .porte .nom { min-width: 0; } }
+.entete {
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--g-md);
+  padding-bottom: var(--g-lg); border-bottom: 1px solid var(--line);
+}
+.entete__marque { display: flex; align-items: center; gap: var(--g-sm); margin-right: auto; }
+.entete__titre { font-size: 20px; }
+.entete__titre em { font-style: normal; color: var(--mute); font-weight: 400; }
+
+/* Le libelle de section : capitales, interlettrage ouvert. JAMAIS une gelule
+   arrondie avec un tiret dedans — c est la signature de la page generee. */
+.libelle {
+  font-size: 12px; font-weight: 600; letter-spacing: 0.1em; line-height: 1.2;
+  text-transform: uppercase; color: var(--mute); margin: 0;
+}
+
+/* Sur le canvas, le relief ne vient PAS d une ombre portee — il n y en a
+   aucune sur cette page : il vient de la bordure et d un filet lumineux haut. */
+.carte {
+  background: var(--canvas-raised);
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  padding: var(--g-lg);
+  position: relative;
+}
+.carte::before {
+  content: ''; position: absolute; inset: 0 0 auto 0; height: 1px;
+  background: rgba(255, 255, 255, 0.07);
+  border-radius: var(--r-card) var(--r-card) 0 0;
+}
+
+/* ════════════════════════════════════════════════ le bandeau d armement
+   L objet le plus gros de la page : on doit savoir si le bot engage de
+   l argent sans avoir a lire une ligne. */
+.arme {
+  margin: var(--g-lg) 0;
+  border-radius: var(--r-card-lg);
+  border: 1px solid var(--line-strong);
+  background: var(--canvas-raised);
+  padding: var(--g-xl);
+  display: flex; flex-wrap: wrap; align-items: center; gap: var(--g-lg);
+}
+.arme--vif { background: var(--lime); border-color: var(--lime-deep); }
+.arme--vif .arme__etat, .arme--vif .arme__pourquoi, .arme--vif .libelle,
+.arme--vif .champ__aide { color: var(--on-lime); }
+.arme__bloc { margin-right: auto; min-width: 0; }
+.arme__etat { font-size: 34px; font-weight: 550; letter-spacing: -0.03em; line-height: 1.05; margin: var(--g-xs) 0 0; }
+.arme__pourquoi { color: var(--mute); font-size: 14px; margin: var(--g-xs) 0 0; }
+
+.bouton {
+  font: 600 16px var(--sans); letter-spacing: -0.01em;
+  padding: var(--g-sm) var(--g-lg); min-height: 48px;
+  border-radius: var(--r-control); border: 1px solid var(--line-strong);
+  background: var(--canvas-high); color: var(--on-canvas);
+  cursor: pointer; transition: background var(--micro) var(--ease);
+}
+.bouton:hover { background: var(--line-strong); }
+.bouton--lime { background: var(--lime); color: var(--on-lime); border-color: var(--lime); }
+.bouton--lime:hover { background: var(--lime-deep); border-color: var(--lime-deep); }
+.bouton--arret { background: var(--on-canvas); color: var(--canvas); border-color: var(--on-canvas); }
+.bouton--arret:hover { background: var(--soft); }
+.bouton--mince { min-height: 40px; padding: var(--g-xs) var(--g-md); font-size: 14px; }
+.bouton[disabled] { opacity: 0.45; cursor: not-allowed; }
+
+/* ═══════════════════════════════════════════════════════════════ le bilan */
+.tuiles { display: grid; gap: var(--g-sm); margin: var(--g-lg) 0; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+.tuile { background: var(--canvas-raised); border: 1px solid var(--line); border-radius: var(--r-card); padding: var(--g-md) var(--g-lg); }
+.tuile__valeur { font-size: 28px; font-weight: 550; letter-spacing: -0.025em; margin: var(--g-xs) 0 0; line-height: 1.1; }
+.tuile__valeur--or { color: var(--gold); }
+.tuile__valeur--gain { color: var(--success); }
+.tuile__valeur--perte { color: var(--error); }
+.tuile__note { font-size: 13px; color: var(--mute); margin: 4px 0 0; }
+
+/* ════════════════════════════════════════════════════════════ les reglages */
+.grille-champs { display: grid; gap: var(--g-md); grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); margin-top: var(--g-md); }
+.champ { display: flex; flex-direction: column; gap: var(--g-xs); }
+.champ__nom { font-size: 14px; color: var(--soft); font-weight: 500; }
+.champ__aide { font-size: 13px; color: var(--mute); line-height: 1.45; margin: 0; }
+/* 🔴 16px minimum : en dessous, Safari iOS zoome au focus du champ. */
+.champ input[type="number"], .jetonchamp {
+  font: 400 16px var(--mono);
+  background: var(--canvas-high); color: var(--on-canvas);
+  border: 1px solid var(--line-strong); border-radius: var(--r-control);
+  padding: var(--g-sm) var(--g-md); min-height: 48px; width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+.bascule { display: flex; align-items: center; gap: var(--g-sm); cursor: pointer; font-size: 15px; color: var(--soft); }
+.bascule input { width: 22px; height: 22px; accent-color: var(--lime); flex: 0 0 auto; }
+
+/* ════════════════════════════════════════════════════════════ les marches */
+.marches { display: grid; gap: var(--g-md); grid-template-columns: repeat(auto-fit, minmax(310px, 1fr)); margin-top: var(--g-md); }
+.marche__haut { display: flex; align-items: baseline; gap: var(--g-sm); }
+.marche__nom { font: 500 15px var(--mono); color: var(--soft); margin-right: auto; }
+.marche__reste { font-size: 14px; color: var(--mute); }
+.marche__marge { font-size: 40px; font-weight: 550; letter-spacing: -0.03em; color: var(--gold); line-height: 1.05; margin: var(--g-xs) 0 2px; }
+.marche__marge--nulle { color: var(--mute); }
+.marche__sous { font-size: 13px; color: var(--mute); margin: 0; }
+
+.jambes { display: grid; grid-template-columns: 1fr 1fr; gap: var(--g-sm); margin-top: var(--g-md); }
+.jambe { background: var(--canvas); border: 1px solid var(--line); border-radius: var(--r-control); padding: var(--g-sm) var(--g-md); }
+.jambe__nom { font-size: 12px; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--mute); margin: 0; }
+.jambe__prix { display: flex; justify-content: space-between; gap: var(--g-xs); font: 400 15px var(--mono); margin-top: 4px; }
+.jambe__achat { color: var(--success); }
+.jambe__vente { color: var(--error); }
+.niveaux { margin: var(--g-xs) 0 0; font: 400 12px var(--mono); color: var(--mute); }
+.niveaux div { display: flex; justify-content: space-between; }
+
+/* La place dans la file : une barre, parce qu une position dans une file est
+   une proportion avant d etre un nombre. */
+.file { margin-top: var(--g-md); border-top: 1px solid var(--line); padding-top: var(--g-sm); }
+.file__ligne { display: flex; justify-content: space-between; gap: var(--g-xs); font-size: 13px; color: var(--soft); }
+.file__barre { height: 8px; border-radius: var(--r-pill); background: var(--canvas-high); margin-top: var(--g-xs); overflow: hidden; }
+.file__plein { height: 100%; background: var(--lime); border-radius: var(--r-pill); transition: width var(--micro) var(--ease); }
+
+/* La pastille d etat : un RECTANGLE PLEIN, en majuscules. Pas une gelule. */
+.pastille {
+  display: inline-block; padding: 3px var(--g-xs);
+  font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase;
+  border-radius: 4px; background: var(--canvas-high); color: var(--soft);
+}
+.pastille--arme { background: var(--lime); color: var(--on-lime); }
+.pastille--complet { background: var(--success); color: var(--on-canvas); }
+.pastille--boiteux { background: var(--error); color: var(--on-canvas); }
+.pastille--file { background: var(--gold); color: var(--on-gold); }
+
+/* ══════════════════════════════════════════════════════════ les portes */
+.portes { display: grid; gap: var(--g-xs); margin-top: var(--g-md); }
+.porte { display: flex; align-items: baseline; gap: var(--g-sm); font-size: 14px; }
+/* 🔴 La couleur ne porte JAMAIS le sens seule : le marqueur est un carre
+   plein pour « passe » et un carre EVIDE pour « casse », en plus de la
+   couleur — le lime et le rouge se confondent en vision deutan. */
+.porte__p { width: 10px; height: 10px; flex: 0 0 auto; margin-top: 7px; border-radius: 2px; }
+.porte--ok .porte__p { background: var(--success); }
+.porte--ko .porte__p { border: 2px solid var(--error); }
+.porte__nom { flex: 0 0 auto; min-width: 170px; color: var(--soft); }
+.porte__det { font: 400 13px var(--mono); color: var(--mute); overflow-wrap: anywhere; }
+.porte--ko .porte__det { color: var(--error); }
+
+.chiffres { display: grid; gap: 2px var(--g-lg); grid-template-columns: 1fr auto; font-size: 14px; margin: var(--g-md) 0 0; }
+.chiffres dt { color: var(--mute); }
+.chiffres dd { margin: 0; font: 400 14px var(--mono); text-align: right; color: var(--soft); }
+.chiffres dd.gain { color: var(--success); }
+.chiffres dd.perte { color: var(--error); }
+
+/* ════════════════════════════════════════════════════════════ le journal */
+.journal { margin-top: var(--g-md); max-height: 460px; overflow-y: auto; border-radius: var(--r-control); }
+.ligne {
+  display: grid; grid-template-columns: 74px 110px 1fr; gap: var(--g-sm);
+  padding: var(--g-xs) var(--g-sm); border-bottom: 1px solid var(--line);
+  font-size: 14px; align-items: baseline;
+}
+.ligne:first-child { animation: entre var(--micro) var(--ease); }
+@keyframes entre { from { background: var(--canvas-high); } to { background: transparent; } }
+.ligne__t { font: 400 12px var(--mono); color: var(--mute); }
+.ligne__texte { color: var(--soft); min-width: 0; overflow-wrap: anywhere; }
+.ligne--grave .ligne__texte { color: var(--error); }
+.ligne--attention .ligne__texte { color: var(--warning); }
+.ligne--bien .ligne__texte { color: var(--success); }
+
+/* ═══════════════════════════════════════════════════════════════ le pouls */
+.pouls { display: flex; align-items: center; gap: var(--g-xs); font-size: 13px; color: var(--mute); }
+.pouls__point { width: 9px; height: 9px; border-radius: var(--r-pill); background: var(--error); flex: 0 0 auto; }
+.pouls--vif .pouls__point { background: var(--lime); animation: battre 2s ease-in-out infinite; }
+@keyframes battre { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+.ennui {
+  border: 1px solid var(--error); border-radius: var(--r-card);
+  padding: var(--g-md) var(--g-lg); margin: var(--g-md) 0;
+  background: var(--canvas-raised); color: var(--soft);
+}
+.ennui--doux { border-color: var(--warning); }
+.ennui__titre { color: var(--error); font-weight: 600; margin: 0 0 var(--g-xs); }
+.ennui--doux .ennui__titre { color: var(--warning); }
+.ennui p { margin: 0 0 var(--g-xs); }
+.ennui p:last-child { margin-bottom: 0; }
+
+.section { margin-top: var(--g-2xl); }
+.section__haut { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--g-sm); margin-bottom: var(--g-sm); }
+.section__haut h2 { font-size: 22px; margin-right: auto; }
+.deux { display: grid; gap: var(--g-md); grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+
+.pied { margin-top: var(--g-3xl); padding-top: var(--g-lg); border-top: 1px solid var(--line); color: var(--mute); font-size: 13px; }
+.pied p { margin: 0 0 var(--g-xs); }
+.pied button {
+  background: none; border: none; color: var(--gold); cursor: pointer;
+  font: inherit; text-decoration: underline; padding: 0;
+}
+
+/* 🔴 `reduce` coupe TOUT, et la page reste entierement lisible sans : aucune
+   information n est portee par une animation. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+/* A 360px, aucun debordement horizontal. */
+@media (max-width: 440px) {
+  .jambes { grid-template-columns: 1fr; }
+  .arme__etat { font-size: 26px; }
+  .ligne { grid-template-columns: 62px 1fr; }
+  .ligne__genre { display: none; }
+  .porte__nom { min-width: 0; }
+}
 </style>
 </head>
 <body>
-<div class="page">
-  <header>
-    <h1>CIAM Capital <span>· ensembles complets</span></h1>
-    <div class="quand" id="quand">chargement…</div>
+
+<a class="evitement" href="#journal">Aller au journal</a>
+
+<div class="coque">
+  <header class="entete">
+    <div class="entete__marque">
+      <!-- SVG inline. Une seule marque : l etoile. Aucune bibliotheque d icones,
+           aucun emoji. -->
+      <svg width="26" height="26" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+        <path d="M12 1.6l2.6 6.9 6.9 2.6-6.9 2.6L12 20.6l-2.6-6.9L2.5 11.1l6.9-2.6z" fill="var(--lime)"/>
+      </svg>
+      <h1 class="entete__titre">CIAM Capital <em>· moteur</em></h1>
+    </div>
+    <div class="pouls" id="pouls">
+      <span class="pouls__point"></span><span id="poulsTexte">connexion…</span>
+    </div>
   </header>
 
-  <div class="verdict" id="verdict">
-    <span class="pastille"></span>
-    <span class="mot" id="mot">…</span>
-    <span class="pourquoi" id="pourquoi"></span>
-  </div>
+  <div id="ennuis"></div>
 
-  <div class="perime" id="perime" hidden></div>
-
-  <div class="grille">
-    <section class="bloc">
-      <h2>Ce qui est branché</h2>
-      <div class="portes" id="portes"></div>
-    </section>
-
-    <section class="bloc">
-      <h2>Le compte</h2>
-      <dl class="chiffres" id="compte"></dl>
-    </section>
-
-    <section class="bloc">
-      <h2>Le collecteur</h2>
-      <dl class="chiffres" id="collecteur"></dl>
-    </section>
-  </div>
-
-  <section class="bloc" style="margin-bottom:14px">
-    <h2>La stratégie</h2>
-    <p class="regle" id="regle"></p>
-    <dl class="chiffres" id="strategie"></dl>
-    <p class="note" id="risque"></p>
-  </section>
-
-  <section class="bloc" style="margin-bottom:14px">
-    <h2>Les marchés suivis · dernière minute mesurée</h2>
-    <div class="defile">
-      <table>
-        <thead>
-          <tr>
-            <th>Marché</th><th>Marge moy</th><th>min</th><th>max</th>
-            <th>Profondeur</th><th>min</th><th>Échanges</th><th>Notionnel</th>
-            <th>Répartition de la marge</th>
-          </tr>
-        </thead>
-        <tbody id="marches"></tbody>
-      </table>
+  <!-- ══════════════════════════════════════════════ l interrupteur -->
+  <section class="arme" id="bandeau" aria-live="polite">
+    <div class="arme__bloc">
+      <p class="libelle">état du moteur</p>
+      <p class="arme__etat" id="armeEtat">—</p>
+      <p class="arme__pourquoi" id="armePourquoi">en attente du flux</p>
     </div>
-    <p class="legende">Les barres montrent combien de secondes la marge valait 1, 2, 3… cents dans la minute. Ambre = 5 cents et plus.</p>
+    <div id="armeActions"></div>
   </section>
 
-  <section class="bloc" id="blocPositions" hidden style="margin-bottom:14px">
-    <h2>Positions</h2>
-    <div class="defile">
-      <table>
-        <thead><tr><th>Marché</th><th>Issue</th><th>Parts</th><th>Prix moy</th><th>Valeur</th><th>PnL</th><th>État</th></tr></thead>
-        <tbody id="positions"></tbody>
-      </table>
+  <!-- ═════════════════════════════════════════════════════ le bilan -->
+  <div class="tuiles" id="tuiles"></div>
+
+  <!-- ════════════════════════════════════════════════════ les marches -->
+  <section class="section">
+    <div class="section__haut">
+      <h2>Marchés</h2>
+      <p class="libelle">marge · carnet · notre place dans la file</p>
+    </div>
+    <div class="marches" id="marches"></div>
+  </section>
+
+  <!-- ════════════════════════════════════════════════════ les reglages -->
+  <section class="section">
+    <div class="section__haut">
+      <h2>Réglages</h2>
+      <p class="libelle" id="reglagesSource">—</p>
+    </div>
+    <div class="carte">
+      <form id="formReglages">
+        <div class="grille-champs" id="reglagesGrille"></div>
+        <div style="display:flex;flex-wrap:wrap;gap:var(--g-sm);align-items:center;margin-top:var(--g-lg)">
+          <button class="bouton bouton--lime" type="submit">Enregistrer</button>
+          <p class="champ__aide" id="reglagesRetour"></p>
+        </div>
+      </form>
     </div>
   </section>
 
-  <section class="bloc ennuis" id="blocEnnuis" hidden>
-    <h2>Ennuis rencontrés en relevant l'état</h2>
-    <ul id="ennuis"></ul>
+  <!-- ═══════════════════════════════════════════════════ le journal -->
+  <section class="section" id="journal">
+    <div class="section__haut">
+      <h2>Journal</h2>
+      <p class="libelle" id="journalCompte">—</p>
+    </div>
+    <div class="carte" style="padding:var(--g-xs)">
+      <div class="journal" id="journalCorps" aria-live="polite"></div>
+    </div>
   </section>
 
-  <footer>
-    Lecture seule. Cette page n'affiche que ce que le backend lui donne ;
-    aucune clé de compte ne descend dans le navigateur. Rafraîchissement toutes les 10&nbsp;s.
-    <span id="piedJeton"></span>
+  <!-- ═══════════════════════════════════════════════════ le compte -->
+  <section class="section">
+    <div class="section__haut">
+      <h2>Compte</h2>
+      <p class="libelle" id="compteAge">relevé lent · toutes les 20 s</p>
+    </div>
+    <div class="deux">
+      <div class="carte">
+        <p class="libelle">ce qui est branché</p>
+        <div class="portes" id="portes"></div>
+      </div>
+      <div class="carte">
+        <p class="libelle">le compte à la place</p>
+        <dl class="chiffres" id="compte"></dl>
+      </div>
+    </div>
+  </section>
+
+  <footer class="pied">
+    <p id="piedFlux">—</p>
+    <p>Page privée. Elle n’affiche que ce que le moteur publie, et ne contient aucun secret
+      — la clé ne descend jamais dans le navigateur.<span id="piedJeton"></span></p>
   </footer>
-</div>
-
-<!-- Demande de jeton : affichee UNIQUEMENT quand la page est servie ailleurs
-     que par le VPS (Hostinger), ou le relais nginx n existe pas. -->
-<div class="voile" id="voile" hidden>
-  <form class="bloc demande" id="demande">
-    <h2>Accès</h2>
-    <p class="note" style="margin:0 0 12px">
-      Cette page est servie par Hostinger et interroge l'API de CIAM Capital.
-      Le jeton n'est pas dans le site&nbsp;: il est gardé dans ce navigateur seulement.
-    </p>
-    <input type="password" id="champJeton" placeholder="jeton de l'API" autocomplete="current-password" required>
-    <button type="submit">Entrer</button>
-    <p class="note" id="erreurJeton" hidden></p>
-  </form>
 </div>
 
 <script src="config.js"></script>
 <script>
-const $ = (id) => document.getElementById(id);
-const nf = (n, d = 2) => (n === null || n === undefined || Number.isNaN(Number(n)) ? '—' : Number(n).toLocaleString('fr-FR', { minimumFractionDigits: d, maximumFractionDigits: d }));
-const ni = (n) => (n === null || n === undefined ? '—' : Number(n).toLocaleString('fr-FR'));
-const cents = (x) => (x === null || x === undefined ? '—' : (Number(x) * 100).toFixed(2) + ' c');
+'use strict';
 
-function signe(n) {
-  if (n === null || n === undefined) return '';
-  return Number(n) > 0 ? 'pos' : Number(n) < 0 ? 'neg' : '';
-}
-function lignes(dl, paires) {
-  dl.replaceChildren();
-  for (const [nom, valeur, classe] of paires) {
-    const dt = document.createElement('dt'); dt.textContent = nom;
-    const dd = document.createElement('dd'); dd.textContent = valeur;
-    if (classe) dd.className = classe;
-    dl.append(dt, dd);
-  }
-}
-
-function histogramme(h) {
-  const cel = document.createElement('td');
-  if (!h || Object.keys(h).length === 0) { cel.textContent = '—'; return cel; }
-  const boite = document.createElement('div');
-  boite.className = 'histo';
-  const clefs = Object.keys(h).map(Number).sort((a, b) => a - b);
-  const plafond = Math.max(...clefs.map((c) => h[String(c)]));
-  // On dessine de 1 cent jusqu au plus grand observe : les trous se voient.
-  for (let c = Math.min(1, clefs[0]); c <= clefs[clefs.length - 1]; c++) {
-    const v = h[String(c)] ?? 0;
-    const barre = document.createElement('i');
-    barre.style.height = `${Math.max(2, Math.round((v / plafond) * 30))}px`;
-    if (c >= 5) barre.className = 'chaud';
-    barre.title = `${c} cent${c > 1 ? 's' : ''} : ${v} s`;
-    boite.append(barre);
-  }
-  cel.append(boite);
-  return cel;
-}
-
-function rendre(e) {
-  const t = new Date(e.horodatage);
-  $('quand').textContent = `relevé ${t.toLocaleTimeString('fr-FR')}`;
-
-  // ---- le verdict
-  const v = $('verdict');
-  v.className = 'verdict ' + (e.toutVa ? 'ok' : 'ko');
-  const casses = (e.portes || []).filter((p) => !p.ok);
-  $('mot').textContent = e.toutVa ? 'TOUT EST CONNECTÉ' : 'QUELQUE CHOSE EST CASSÉ';
-  $('pourquoi').textContent = e.toutVa
-    ? `les ${(e.portes || []).length} vérifications passent · aucun ordre n'est passé`
-    : casses.map((p) => p.nom).join(' · ');
-
-  // ---- peremption : un etat vieux de plus de 90 s n est plus un etat
-  const age = Math.round((Date.now() - t.getTime()) / 1000);
-  const p = $('perime');
-  if (age > 90) {
-    p.hidden = false;
-    p.textContent = `⚠️ Cet état date de ${age} s. Le générateur ne tourne probablement plus — ce que vous lisez est peut-être faux.`;
-  } else p.hidden = true;
-
-  // ---- les portes
-  const dp = $('portes');
-  dp.replaceChildren();
-  for (const po of e.portes || []) {
-    const d = document.createElement('div');
-    d.className = 'porte ' + (po.ok ? 'ok' : 'ko');
-    const pas = document.createElement('span'); pas.className = 'p';
-    const nom = document.createElement('span'); nom.className = 'nom'; nom.textContent = po.nom;
-    const det = document.createElement('span'); det.className = 'det'; det.textContent = po.detail;
-    d.append(pas, nom, det);
-    dp.append(d);
-  }
-
-  // ---- le compte
-  const c = e.compte || {};
-  lignes($('compte'), [
-    ['Solde disponible', nf(c.soldePusd) + ' pUSD', 'gros'],
-    ['PnL réalisé', nf(c.pnlRealise) + ' $', signe(c.pnlRealise)],
-    ['Volume traité', nf(c.volumeUsdc, 0) + ' $'],
-    ['Échanges', ni(c.echanges) + ' sur ' + ni(c.marchesTraites) + ' marchés'],
-    ['Plus gros gain', nf(c.plusGrosGain) + ' $'],
-    ['Frais nets payés', nf(c.fraisNets) + ' $', signe(c.fraisNets)],
-    ['dont remboursés', '+' + nf(c.fraisRembourses) + ' $', 'pos'],
-    ['Rabais maker touchés', nf(c.rabaisMaker) + ' $'],
-    ['Ordres ouverts', ni(c.ordresOuverts)],
-    ['Positions à racheter', ni(c.positionsARacheter)],
-  ]);
-
-  // ---- le collecteur
-  const k = e.collecteur || {};
-  const mo = k.octetsTrames ? (k.octetsTrames / 1048576).toFixed(1) + ' Mo' : '—';
-  lignes($('collecteur'), [
-    ['Trames reçues', ni(k.trames), 'gros'],
-    ['Échanges vus', ni(k.echanges)],
-    ['Silence', k.silenceS === null || k.silenceS === undefined ? '—' : k.silenceS + ' s', Number(k.silenceS) > 30 ? 'neg' : ''],
-    ['En marche depuis', k.depuisS ? Math.floor(k.depuisS / 60) + ' min' : '—'],
-    ['Minutes agrégées', ni(k.lignesAgregat)],
-    ['Volume lu', mo],
-    ['Reconnexions', ni(k.reconnexions), Number(k.reconnexions) > 0 ? 'neg' : ''],
-    ['Rétention', (k.retentionJours ?? '—') + ' jours'],
-    ['Marchés suivis', ni((k.marches || []).length)],
-  ]);
-
-  // ---- la strategie
-  const s = e.strategie || {};
-  $('regle').textContent = s.regle || '';
-  const passe = document.createElement('span');
-  passe.className = 'etiquette ' + (s.passeDesOrdres ? 'oui' : 'non');
-  passe.textContent = s.passeDesOrdres ? 'ordres actifs' : 'aucun ordre passé';
-  lignes($('strategie'), [
-    ['Marché visé', s.nom || '—'],
-    ['Gain par paire', s.gainParPaire || '—'],
-    ['Frais maker', nf(s.fraisMaker, 0) + ' %'],
-    ['Frais taker (BTC 5 min)', nf(Number(s.fraisTakerBtc5m) * 100, 0) + ' %'],
-    ['Coût de sortie d’une jambe seule', nf(s.coutSortieJambeSeuleCents) + ' c par part', 'neg'],
-  ]);
-  const dd = document.createElement('dd'); dd.append(passe);
-  const dt = document.createElement('dt'); dt.textContent = 'État';
-  $('strategie').append(dt, dd);
-  $('risque').textContent = `${s.risque || ''} ${s.bloquePar ? '— ' + s.bloquePar : ''}`;
-
-  // ---- les marches
-  const tb = $('marches');
-  tb.replaceChildren();
-  for (const m of e.marches || []) {
-    const tr = document.createElement('tr');
-    const court = String(m.slug || '').replace('btc-updown-5m-', '');
-    const fin = Number(court) ? new Date(Number(court) * 1000).toLocaleTimeString('fr-FR') : court;
-    const cel = (txt, cls) => { const td = document.createElement('td'); td.textContent = txt; if (cls) td.className = cls; return td; };
-    tr.append(cel(fin, 'nom'));
-    tr.append(cel(cents(m.margeMoy)));
-    tr.append(cel(cents(m.margeMin)));
-    tr.append(cel(cents(m.margeMax)));
-    tr.append(cel(m.profondeurMoy === null ? '—' : nf(m.profondeurMoy, 0)));
-    tr.append(cel(m.profondeurMin === null ? '—' : nf(m.profondeurMin, 2)));
-    tr.append(cel(ni(m.echanges)));
-    tr.append(cel(nf(m.notionnel, 0) + ' $'));
-    tr.append(histogramme(m.histogrammeCents));
-    tb.append(tr);
-  }
-  if ((e.marches || []).length === 0) {
-    const tr = document.createElement('tr');
-    const td = document.createElement('td');
-    td.colSpan = 9; td.className = 'nom'; td.textContent = 'aucune minute agrégée pour l’instant';
-    tr.append(td); tb.append(tr);
-  }
-
-  // ---- les positions
-  const bp = $('blocPositions');
-  const tp = $('positions');
-  tp.replaceChildren();
-  const pos = e.positions || [];
-  bp.hidden = pos.length === 0;
-  for (const po of pos) {
-    const tr = document.createElement('tr');
-    const cel = (txt, cls) => { const td = document.createElement('td'); td.textContent = txt; if (cls) td.className = cls; return td; };
-    tr.append(cel(po.titre, 'nom'));
-    tr.append(cel(po.issue, 'nom'));
-    tr.append(cel(nf(po.parts, 2)));
-    tr.append(cel(nf(po.prixMoyen, 4)));
-    tr.append(cel(nf(po.valeur) + ' $'));
-    tr.append(cel(nf(po.pnl) + ' $', signe(po.pnl)));
-    tr.append(cel(po.etat, 'nom'));
-    tp.append(tr);
-  }
-
-  // ---- les ennuis
-  const be = $('blocEnnuis');
-  const ue = $('ennuis');
-  ue.replaceChildren();
-  const en = e.ennuis || [];
-  be.hidden = en.length === 0;
-  for (const x of en) { const li = document.createElement('li'); li.textContent = x; ue.append(li); }
-}
-
-// ---------------------------------------------------------------- l'accès
+// ══════════════════════════════════════════════════════════ configuration
 //
-// 🔴 Le jeton n'est JAMAIS dans le build. Servie par le VPS, la page passe par
-// le relais nginx qui l'injecte côté serveur. Servie par Hostinger, c'est la
-// personne devant l'écran qui l'apporte, et il reste dans CE navigateur.
-const CFG = window.CIAM || { api: '', chemin: 'etat.json', jetonRequis: false };
+// `window.CIAM` vient de `config.js`, remplace selon la destination : servie
+// par le VPS (relais nginx, aucun jeton a saisir) ou par Hostinger (jeton
+// apporte par la personne devant l ecran).
+//
+// ⚠️ Les valeurs par defaut ci-dessous sont celles du VPS. C est deliberement
+// le cas le MOINS dangereux : si `config.js` manquait sur Hostinger, la page
+// appellerait des chemins relatifs qui rendent 404 — visible — au lieu de
+// croire qu aucun jeton n est requis et de ne rien demander.
+const CFG = Object.assign({
+  api: '',
+  chemin: 'etat.json',
+  cheminFlux: 'flux',
+  cheminReglages: 'reglages',
+  cheminArmer: 'armer',
+  jetonRequis: false,
+  ou: '?',
+}, window.CIAM || {});
+const BASE = CFG.api ? CFG.api.replace(/\/+$/, '') + '/' : '';
 const CLEF = 'ciam.jeton';
 const litJeton = () => { try { return localStorage.getItem(CLEF) || ''; } catch { return ''; } };
 const ecritJeton = (v) => { try { v ? localStorage.setItem(CLEF, v) : localStorage.removeItem(CLEF); } catch { /* navigation privée */ } };
 
-function demanderJeton(message) {
-  $('voile').hidden = false;
-  const e = $('erreurJeton');
-  e.hidden = !message;
-  e.textContent = message || '';
-  $('champJeton').focus();
+/** Le jeton part en EN-TETE, jamais en parametre d URL. */
+function entetes(extra) {
+  const h = Object.assign({ accept: 'application/json' }, extra || {});
+  if (CFG.jetonRequis) {
+    const j = litJeton();
+    if (j) h['Authorization'] = 'Bearer ' + j;
+  }
+  return h;
 }
 
-$('demande').addEventListener('submit', (ev) => {
+const $ = (id) => document.getElementById(id);
+
+// ══════════════════════════════════════════════════════════ les formats
+//
+// 🔴 On n invente JAMAIS un chiffre. `null` s affiche en tiret cadratin, pas
+// en zero : un zero ment, un tiret dit « on ne sait pas ».
+const TIRET = '—';
+const vide = (v) => v === null || v === undefined || (typeof v === 'number' && !isFinite(v));
+const nb = (v, d) => (vide(v) ? TIRET : Number(v).toFixed(d === undefined ? 2 : d));
+const usd = (v) => (vide(v) ? TIRET : (Number(v) >= 0 ? '+' : '−') + Math.abs(Number(v)).toFixed(2) + ' $');
+const cts = (v) => (vide(v) ? TIRET : Number(v).toFixed(0) + 'c');
+const duree = (s) => {
+  if (vide(s)) return TIRET;
+  if (s < 0) return 'terminé';
+  const m = Math.floor(s / 60);
+  return m > 0 ? m + ' min ' + String(Math.floor(s % 60)).padStart(2, '0') + ' s' : Math.floor(s) + ' s';
+};
+
+// 🔴 Le moteur met des emoji dans ses textes — utiles dans les journaux du
+// serveur, interdits a l ecran par le design system. On les retire ici ; la
+// gravite est portee par la COULEUR de la ligne, pas par un pictogramme.
+const sansEmoji = (t) => String(t == null ? '' : t)
+  .replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{2B00}-\u{2BFF}]/gu, '')
+  .replace(/\s{2,}/g, ' ')
+  .trim();
+
+/** Jamais `innerHTML` avec des donnees : un slug ou un message venu du reseau
+ *  serait interprete comme du balisage. */
+function elt(balise, classe, texte) {
+  const e = document.createElement(balise);
+  if (classe) e.className = classe;
+  if (texte !== undefined) e.textContent = texte;
+  return e;
+}
+
+// ══════════════════════════════════════════════════════════ l etat local
+let dernierEtat = null;
+let bornesServeur = null;
+let modifieA = null;
+/** Vrai des que la personne touche un champ : on cesse alors de repeindre le
+ *  formulaire a chaque trame, sinon la saisie serait effacee une fois par
+ *  seconde. */
+let formTouche = false;
+let demandeArmement = false;
+let jetonDemande = false;
+
+// ══════════════════════════════════════════════════════════ les ennuis
+function montrerEnnuis(liste) {
+  const hote = $('ennuis');
+  // Quand le formulaire de jeton est affiche, on ne l ecrase pas : c est le
+  // seul geste qui peut debloquer la page.
+  if (jetonDemande) return;
+  hote.textContent = '';
+  for (const e of liste) {
+    const c = elt('div', 'ennui' + (e.doux ? ' ennui--doux' : ''));
+    c.append(elt('p', 'ennui__titre', e.titre), elt('p', undefined, e.detail));
+    hote.append(c);
+  }
+}
+
+// ══════════════════════════════════════════════════════════ l armement
+function peindreArmement(e) {
+  const arme = e.arme === true;
+  const agit = e.peutAgir === true;
+  $('bandeau').classList.toggle('arme--vif', arme && agit);
+  $('armeEtat').textContent = arme ? (agit ? 'ARMÉ' : 'ARMÉ, MAIS BLOQUÉ') : 'ÉTEINT';
+
+  const r = e.reglages || {};
+  let pourquoi;
+  if (e.coupeCircuit) pourquoi = 'coupe-circuit : ' + e.coupeCircuit + ' — seul un redémarrage le lève';
+  else if (!arme) pourquoi = 'à blanc : le moteur observe, décide et journalise, et ne poste rien';
+  else if (e.aBlancCar) pourquoi = 'ne peut pas agir : ' + e.aBlancCar;
+  else if (e.passeurPresent !== true) pourquoi = 'aucun passeur d’ordres : pas de clé lisible sur la machine';
+  else pourquoi = r.taillePartsParJambe + ' parts par jambe · seuil ' + r.margeMiniCents
+    + 'c · décalage ' + r.decalageTicks + ' tick(s) · ' + r.marchesSimultanes + ' marché(s)';
+  $('armePourquoi').textContent = pourquoi;
+
+  // 🔴 L ASYMETRIE EST VOULUE. Armer demande DEUX gestes, avec les réglages
+  // récapitulés entre les deux : c est un bot qui engage de l argent réel, et
+  // un clic distrait ne doit pas suffire. ÉTEINDRE est un seul clic, toujours
+  // disponible : un bouton d arrêt difficile à presser n est pas un bouton
+  // d arrêt.
+  const actions = $('armeActions');
+  actions.textContent = '';
+
+  if (arme) {
+    const b = elt('button', 'bouton bouton--arret', 'Éteindre');
+    b.type = 'button';
+    b.addEventListener('click', function () { void armer(false); });
+    actions.append(b);
+    return;
+  }
+
+  if (!demandeArmement) {
+    const b = elt('button', 'bouton bouton--lime', 'Armer le moteur…');
+    b.type = 'button';
+    b.disabled = e.passeurPresent !== true || Boolean(e.coupeCircuit);
+    b.addEventListener('click', function () { demandeArmement = true; peindreArmement(dernierEtat || e); });
+    actions.append(b);
+    if (b.disabled) {
+      actions.append(elt('p', 'champ__aide', e.coupeCircuit ? 'coupe-circuit actif' : 'pas de passeur d’ordres sur la machine'));
+    }
+    return;
+  }
+
+  const boite = elt('div');
+  boite.append(elt('p', 'champ__aide',
+    'Armer avec ' + r.taillePartsParJambe + ' parts par jambe, seuil ' + r.margeMiniCents
+    + 'c, décalage ' + r.decalageTicks + ' ? Coupe-circuit à ' + r.plafondPerteJourUsdc + ' $ de perte sur la journée.'));
+  const rangee = elt('div');
+  rangee.style.cssText = 'display:flex;gap:var(--g-sm);margin-top:var(--g-xs);flex-wrap:wrap';
+  const oui = elt('button', 'bouton bouton--lime', 'Oui, armer');
+  oui.type = 'button';
+  oui.addEventListener('click', function () { demandeArmement = false; void armer(true); });
+  const non = elt('button', 'bouton', 'Annuler');
+  non.type = 'button';
+  non.addEventListener('click', function () { demandeArmement = false; peindreArmement(dernierEtat || e); });
+  rangee.append(oui, non);
+  boite.append(rangee);
+  actions.append(boite);
+}
+
+async function armer(valeur) {
+  try {
+    const r = await fetch(BASE + CFG.cheminArmer, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: entetes({ 'content-type': 'application/json' }),
+      body: JSON.stringify({ arme: valeur }),
+    });
+    const corps = await r.json().catch(function () { return {}; });
+    if (!r.ok) {
+      montrerEnnuis([{ titre: valeur ? 'Armement refusé' : 'Extinction refusée', detail: String(corps.detail || corps.erreur || r.status) }]);
+      return;
+    }
+    montrerEnnuis([]);
+  } catch (err) {
+    montrerEnnuis([{ titre: 'Commande impossible', detail: messageReseau(err) }]);
+  }
+}
+
+// ══════════════════════════════════════════════════════════ le bilan
+function peindreBilan(e) {
+  const b = e.bilan || {};
+  const r = e.reglages || {};
+  const hote = $('tuiles');
+  hote.textContent = '';
+  function tuile(libelle, valeur, classe, note) {
+    const c = elt('div', 'tuile');
+    c.append(elt('p', 'libelle', libelle), elt('p', 'tuile__valeur' + (classe ? ' ' + classe : ''), valeur));
+    if (note) c.append(elt('p', 'tuile__note', note));
+    hote.append(c);
+  }
+  const net = b.netUsdc;
+  tuile('net du jour', usd(net), vide(net) ? '' : net >= 0 ? 'tuile__valeur--gain' : 'tuile__valeur--perte',
+    'acquis + réalisé − frais');
+  tuile('acquis, verrouillé', usd(b.acquisUsdc), 'tuile__valeur--or',
+    nb(b.ensemblesComplets, 0) + ' paires complètes — un ensemble paie 1,00 $ quoi qu’il arrive');
+  tuile('réalisé sur jambes', usd(b.realiseUsdc), Number(b.realiseUsdc) < 0 ? 'tuile__valeur--perte' : '',
+    nb(b.jambesSoldees, 0) + ' jambe(s) soldée(s)');
+  // 🔴 HORS DU NET, et dit comme tel. Une jambe seule échue est PORTÉE jusqu’à
+  // la résolution faute de `side: SELL` dans le passeur : ce chiffre est une
+  // ESTIMATION de ce qu’une vente aurait coûté, pas un montant encaissé. Le
+  // mélanger au réalisé rendrait le net faux.
+  if (Number(b.jambesPortees) > 0) {
+    tuile('jambes PORTÉES', nb(b.jambesPortees, 0), 'tuile__valeur--perte',
+      'perte estimée ' + usd(-Math.abs(Number(b.perteEstimeePorteeUsdc))) + ' — hors du net : la vente n’est pas implémentée');
+  }
+  tuile('frais takers', vide(b.fraisUsdc) ? TIRET : usd(-Math.abs(Number(b.fraisUsdc))), '',
+    nb(b.completions, 0) + ' complétion(s) prise(s) — le maker ne paie rien');
+  tuile('parts engagées', nb(b.partsEnVol, 0), '', 'plafond ' + (vide(r.plafondPartsEnVol) ? TIRET : r.plafondPartsEnVol));
+  tuile('cycles en vol', nb(e.cyclesEnVol, 0), '', (e.marches || []).length + ' marché(s) suivi(s)');
+}
+
+// ══════════════════════════════════════════════════════════ les reglages
+const ORDRE = [
+  ['margeMiniCents', 'Seuil de marge (cents)',
+    'On ne poste que si 1 − achatYES − achatNO atteint ce seuil. La marge est toujours un nombre ENTIER de cents : le tick vaut 0,01.'],
+  ['decalageTicks', 'Décalage de pose (ticks)',
+    '0 = on rejoint la file au meilleur achat, derrière toute la profondeur déjà présente. Négatif = on améliore le prix et on passe en tête de file, mais ça coûte 2 cents de marge par tick, un par jambe.'],
+  ['taillePartsParJambe', 'Taille par jambe (parts)',
+    'Minimum de la place : 5. Les récompenses de liquidité commencent à 50 parts.'],
+  ['marchesSimultanes', 'Marchés simultanés',
+    '3 à 4 marchés de 5 minutes sont ouverts à la fois, jamais plus.'],
+  ['margeCompletionCents', 'Gain net exigé pour compléter (cents)',
+    'Quand une seule jambe est servie, on ne PREND la jambe opposée que si le gain net, frais takers déduits, atteint ce chiffre.'],
+  ['echeanceSortieS', 'Échéance de sortie (s)',
+    'Ce nombre de secondes avant la fin du marché, on cesse d’ouvrir et toute jambe seule est soldée.'],
+  ['plafondPartsEnVol', 'Plafond de parts engagées',
+    'Toutes jambes et tous marchés confondus.'],
+  ['plafondPerteJourUsdc', 'Coupe-circuit (perte du jour, $)',
+    'Au-delà, le moteur se désarme et retire tout jusqu’au redémarrage.'],
+];
+
+function peindreReglages(e) {
+  $('reglagesSource').textContent = e.sourceReglages === 'fichier'
+    ? 'enregistrés' + (modifieA ? ' · ' + String(modifieA).slice(0, 19).replace('T', ' ') : '')
+    : 'jamais enregistrés — le moteur tourne sur les valeurs par défaut, désarmé';
+  if (formTouche) return;
+
+  const r = e.reglages || {};
+  const bornes = bornesServeur || {};
+  const grille = $('reglagesGrille');
+  grille.textContent = '';
+
+  for (const trio of ORDRE) {
+    const clef = trio[0];
+    const c = elt('div', 'champ');
+    const id = 'r_' + clef;
+    const l = elt('label', 'champ__nom', trio[1]);
+    l.htmlFor = id;
+    const i = elt('input');
+    i.type = 'number';
+    i.id = id;
+    i.name = clef;
+    i.value = vide(r[clef]) ? '' : r[clef];
+    const b = bornes[clef];
+    if (b) {
+      i.min = b.min;
+      i.max = b.max;
+      i.step = b.entier ? 1 : 0.1;
+    }
+    i.addEventListener('input', function () { formTouche = true; });
+    c.append(l, i, elt('p', 'champ__aide', trio[2] + (b ? ' Bornes : ' + b.min + ' à ' + b.max + '.' : '')));
+    grille.append(c);
+  }
+
+  const c = elt('div', 'champ');
+  const l = elt('label', 'bascule');
+  const i = elt('input');
+  i.type = 'checkbox';
+  i.name = 'completerEnTaker';
+  i.checked = r.completerEnTaker === true;
+  i.addEventListener('input', function () { formTouche = true; });
+  l.append(i, elt('span', undefined, 'Compléter la 2ᵉ jambe en PRENANT'));
+  c.append(l, elt('p', 'champ__aide',
+    'Quand une seule jambe est servie, prendre la jambe opposée supprime le risque de jambe mais coûte les frais takers — 1,25 cent la part à p = 0,50. Décoché, on attend en maker et le risque reste.'));
+  grille.append(c);
+}
+
+async function chargerBornes() {
+  try {
+    const r = await fetch(BASE + CFG.cheminReglages, { cache: 'no-store', headers: entetes() });
+    if (!r.ok) return;
+    const corps = await r.json();
+    const d = corps.donnees || corps;
+    // Les bornes viennent du SERVEUR : la page ne les duplique pas. Deux
+    // copies de bornes divergent toujours, et c est le formulaire qui mentirait.
+    bornesServeur = d.bornes || null;
+    modifieA = d.modifieA || null;
+  } catch { /* le flux porte déjà les réglages ; les bornes sont un bonus */ }
+}
+
+$('formReglages').addEventListener('submit', async function (ev) {
   ev.preventDefault();
-  const v = $('champJeton').value.trim();
-  if (!v) return;
-  ecritJeton(v);
-  $('champJeton').value = '';
-  $('voile').hidden = true;
-  relire();
+  const champs = new FormData(ev.target);
+  const corps = {};
+  for (const trio of ORDRE) corps[trio[0]] = Number(champs.get(trio[0]));
+  corps.completerEnTaker = champs.get('completerEnTaker') !== null;
+  // 🔴 Enregistrer des réglages ne doit PAS changer l état d armement : on
+  // renvoie celui qui est en vigueur. Sans ça, enregistrer armerait ou
+  // désarmerait par effet de bord.
+  corps.arme = Boolean(dernierEtat && dernierEtat.arme);
+
+  const retour = $('reglagesRetour');
+  retour.textContent = 'enregistrement…';
+  try {
+    const r = await fetch(BASE + CFG.cheminReglages, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: entetes({ 'content-type': 'application/json' }),
+      body: JSON.stringify(corps),
+    });
+    const rep = await r.json().catch(function () { return {}; });
+    if (!r.ok) {
+      retour.textContent = '';
+      // Les refus arrivent en toutes lettres, avec la raison de chaque borne.
+      const refus = rep.refus && rep.refus.length ? rep.refus.join(' · ') : String(rep.detail || rep.erreur || r.status);
+      montrerEnnuis([{ titre: 'Réglages refusés', detail: refus }]);
+      return;
+    }
+    montrerEnnuis([]);
+    retour.textContent = 'enregistré — le moteur les relit dans la seconde';
+    formTouche = false;
+    await chargerBornes();
+    setTimeout(function () { retour.textContent = ''; }, 4000);
+  } catch (err) {
+    retour.textContent = '';
+    montrerEnnuis([{ titre: 'Enregistrement impossible', detail: messageReseau(err) }]);
+  }
 });
 
-function piedDePage() {
-  const p = $('piedJeton');
-  p.replaceChildren();
-  if (!CFG.jetonRequis) return;
-  const b = document.createElement('button');
-  b.type = 'button';
-  b.textContent = 'Oublier le jeton de ce navigateur';
-  b.addEventListener('click', () => { ecritJeton(''); demanderJeton(''); });
-  p.append(' · ', b);
+// ══════════════════════════════════════════════════════════ les marches
+function peindreJambe(nom, j) {
+  const c = elt('div', 'jambe');
+  c.append(elt('p', 'jambe__nom', nom));
+  const prix = elt('div', 'jambe__prix');
+  prix.append(
+    elt('span', 'jambe__achat', j && !vide(j.achat) ? nb(j.achat) : TIRET),
+    elt('span', 'jambe__vente', j && !vide(j.vente) ? nb(j.vente) : TIRET)
+  );
+  c.append(prix);
+  const niv = elt('div', 'niveaux');
+  const achats = (j && j.achats) || [];
+  for (const n of achats) {
+    const d = elt('div');
+    d.append(elt('span', undefined, nb(n.prix)), elt('span', undefined, nb(n.taille, 0)));
+    niv.append(d);
+  }
+  if (achats.length === 0) niv.append(elt('div', undefined, 'aucun niveau'));
+  c.append(niv);
+  // 🔴 Un carnet non ancré, ou en désaccord avec le haut annoncé par le flux,
+  // ne doit PAS passer pour un carnet sain : la page le dit.
+  if (j && j.ancre === false) c.append(elt('p', 'niveaux', 'carnet non ancré'));
+  else if (j && Number(j.desaccords) > 0) c.append(elt('p', 'niveaux', j.desaccords + ' désaccord(s) de haut de carnet'));
+  return c;
 }
-piedDePage();
 
-async function relire() {
-  if (CFG.jetonRequis && !litJeton()) { demanderJeton(''); return; }
+function peindreFile(titre, f) {
+  const c = elt('div', 'file');
+  const etape = String(f.etape || '');
+  const genre = etape === 'SERVI' ? 'complet' : etape === 'PARTIEL' ? 'boiteux' : 'file';
+  const l1 = elt('div', 'file__ligne');
+  l1.append(
+    elt('span', undefined, titre + ' · ' + nb(f.prix) + ' × ' + nb(f.notreTaille, 0) + ' parts'),
+    elt('span', 'pastille pastille--' + genre, etape)
+  );
+  c.append(l1);
+
+  // 🔴 Devant nous : un INTERVALLE, jamais un chiffre unique. Le flux publie
+  // des tailles AGRÉGÉES par niveau : quand un niveau maigrit, rien ne dit si
+  // c est un échange (qui consomme par l avant, donc nous rapproche) ou une
+  // annulation, dont on ignore la position. Afficher une seule valeur serait
+  // prétendre savoir.
+  const l2 = elt('div', 'file__ligne');
+  l2.append(
+    elt('span', undefined, 'devant nous : ' + nb(f.devantMin, 0) + ' à ' + nb(f.devantMax, 0) + ' parts'),
+    elt('span', undefined, 'au départ ' + nb(f.devantAuDepart, 0))
+  );
+  c.append(l2);
+
+  const barre = elt('div', 'file__barre');
+  const pct = vide(f.avancementPct) ? 0 : Math.max(0, Math.min(100, Number(f.avancementPct)));
+  const plein = elt('div', 'file__plein');
+  plein.style.width = pct + '%';
+  barre.append(plein);
+  c.append(barre);
+
+  const l3 = elt('div', 'file__ligne');
+  l3.append(
+    elt('span', undefined, vide(f.avancementPct) ? 'on était en tête de file' : 'file parcourue ' + pct + ' %'),
+    elt('span', undefined, 'servi ' + nb(f.servie, 0) + (f.servieEstConfirmee ? ' (confirmé)' : ' (estimé)'))
+  );
+  c.append(l3);
+  return c;
+}
+
+function peindreMarches(e) {
+  const hote = $('marches');
+  hote.textContent = '';
+  const liste = e.marches || [];
+  if (liste.length === 0) {
+    const c = elt('div', 'carte');
+    c.append(elt('p', 'champ__aide', 'Aucun marché suivi. Le moteur les redécouvre toutes les 20 secondes.'));
+    hote.append(c);
+    return;
+  }
+  for (const m of liste) {
+    const c = elt('div', 'carte');
+    const haut = elt('div', 'marche__haut');
+    haut.append(elt('span', 'marche__nom', String(m.court || '')), elt('span', 'marche__reste', duree(m.resteS)));
+    c.append(haut);
+
+    const marge = m.margeCents;
+    c.append(elt('p', 'marche__marge' + (vide(marge) ? ' marche__marge--nulle' : ''), vide(marge) ? TIRET : cts(marge)));
+    c.append(elt('p', 'marche__sous', vide(marge)
+      ? 'carnet pas encore exploitable'
+      : 'de marge si les deux jambes maker sont servies'));
+
+    const jambes = elt('div', 'jambes');
+    jambes.append(peindreJambe('yes · up', m.yes), peindreJambe('no · down', m.no));
+    c.append(jambes);
+
+    if (m.cycle) {
+      const t = elt('div', 'file__ligne');
+      t.style.marginTop = 'var(--g-md)';
+      t.append(
+        elt('span', undefined, 'cycle · ' + nb(m.cycle.parts, 0) + ' parts à ' + cts(m.cycle.margeViseeCents)),
+        elt('span', 'pastille' + (m.cycle.aBlanc ? '' : ' pastille--arme'), m.cycle.aBlanc ? 'à blanc' : 'réel')
+      );
+      c.append(t);
+      if (m.cycle.fileYes) c.append(peindreFile('yes', m.cycle.fileYes));
+      if (m.cycle.fileNo) c.append(peindreFile('no', m.cycle.fileNo));
+    }
+    hote.append(c);
+  }
+}
+
+// ══════════════════════════════════════════════════════════ le journal
+const GRAVITE = {
+  COMPLET: 'bien', COMPLETION: 'bien',
+  ARME: 'attention', BOITEUX: 'attention',
+  COUPE: 'grave', ENNUI: 'grave',
+};
+const vus = new Set();
+
+function ajouterLigne(ev, auDebut) {
+  const clef = ev.t + '|' + ev.genre + '|' + ev.texte;
+  if (vus.has(clef)) return;
+  vus.add(clef);
+  // Borne mémoire : la page peut rester ouverte des heures.
+  if (vus.size > 5000) vus.clear();
+
+  const l = elt('div', 'ligne' + (GRAVITE[ev.genre] ? ' ligne--' + GRAVITE[ev.genre] : ''));
+  l.append(
+    elt('span', 'ligne__t', String(ev.t).slice(11, 19)),
+    elt('span', 'ligne__genre libelle', String(ev.genre || '')),
+    elt('span', 'ligne__texte', sansEmoji(ev.texte))
+  );
+  const corps = $('journalCorps');
+  if (auDebut) corps.prepend(l);
+  else corps.append(l);
+  while (corps.childElementCount > 400) corps.lastElementChild.remove();
+  $('journalCompte').textContent = corps.childElementCount + ' ligne(s)';
+}
+
+// ══════════════════════════════════════════════════════════ le compte lent
+function peindreCompte(e) {
+  const dp = $('portes');
+  dp.textContent = '';
+  for (const po of e.portes || []) {
+    const d = elt('div', 'porte ' + (po.ok ? 'porte--ok' : 'porte--ko'));
+    d.append(elt('span', 'porte__p'), elt('span', 'porte__nom', po.nom), elt('span', 'porte__det', po.detail));
+    dp.append(d);
+  }
+  const c = e.compte || {};
+  const dl = $('compte');
+  dl.textContent = '';
+  const paires = [
+    ['Solde disponible', nb(c.soldePusd) + ' pUSD', ''],
+    ['Bilan réalisé, tout temps', nb(c.pnlRealise) + ' $', Number(c.pnlRealise) > 0 ? 'gain' : Number(c.pnlRealise) < 0 ? 'perte' : ''],
+    ['Volume traité', nb(c.volumeUsdc, 0) + ' $', ''],
+    ['Échanges', nb(c.echanges, 0) + ' sur ' + nb(c.marchesTraites, 0) + ' marchés', ''],
+    ['Frais nets payés', nb(c.fraisNets) + ' $', Number(c.fraisNets) < 0 ? 'perte' : ''],
+    ['dont remboursés', nb(c.fraisRembourses) + ' $', 'gain'],
+    ['Rabais maker touchés', nb(c.rabaisMaker) + ' $', ''],
+    ['Ordres ouverts à la place', nb(c.ordresOuverts, 0), ''],
+    ['Positions à racheter', nb(c.positionsARacheter, 0), ''],
+  ];
+  for (const p of paires) {
+    dl.append(elt('dt', undefined, p[0]));
+    dl.append(elt('dd', p[2] || undefined, p[1]));
+  }
+}
+
+async function relireCompte() {
   try {
-    const base = CFG.api ? CFG.api.replace(/\/+$/, '') + '/' : '';
-    // `cache: no-store` : sans lui le navigateur sert un état périmé et la page
-    // mentirait en silence.
-    const opts = { cache: 'no-store', headers: {} };
-    // Le jeton part en EN-TÊTE, jamais en paramètre d'URL : une URL finit dans
-    // les journaux du serveur, ceux de Cloudflare, et l'historique.
-    if (CFG.jetonRequis) opts.headers['Authorization'] = 'Bearer ' + litJeton();
-    const r = await fetch(base + CFG.chemin + '?' + Date.now(), opts);
+    const r = await fetch(BASE + CFG.chemin + '?' + Date.now(), { cache: 'no-store', headers: entetes() });
     if (r.status === 401) {
-      // 🔴 SERVIE PAR LE VPS, LA PAGE NE DOIT RIEN DEMANDER. C'est le relais
-      // nginx qui porte le jeton, côté serveur ; `relire()` n'envoie aucun
-      // en-tête ici (`if (CFG.jetonRequis)` plus haut). Afficher le formulaire
-      // serait réclamer à la personne devant l'écran quelque chose qui ne sera
-      // JAMAIS envoyé — et son message lui dirait en plus, à tort, que la page
-      // vient de Hostinger. Arrivé le 02/12/2026 : `ciam-jeton.conf` ne
-      // correspondait plus au jeton de l'API, et la page accusait l'utilisateur
-      // d'une panne de serveur.
-      //
-      // ⚠️ Ce message ne nomme PAS la variable d'environnement du jeton : le
-      // constructeur du dist relit les octets produits et refuse de livrer une
-      // page qui la contient. Il a refusé la première version de cette ligne.
+      // 🔴 SERVIE PAR LE VPS, LA PAGE NE DOIT RIEN DEMANDER. C est le relais
+      // nginx qui porte le jeton, côté serveur, et la page n envoie aucun
+      // en-tête ici. Afficher le formulaire réclamerait à la personne devant
+      // l écran quelque chose qui ne sera JAMAIS envoyé — et son message lui
+      // dirait en plus, à tort, que la page vient d Hostinger. Arrivé le
+      // 02/12/2026 : le fichier de jeton de nginx ne correspondait plus à
+      // celui de l API, et la page accusait l utilisateur d une panne de
+      // serveur.
       if (!CFG.jetonRequis) {
-        throw new Error('401 — le relais nginx n’a pas de jeton valide (ciam-jeton.conf, sur le VPS)');
+        montrerEnnuis([{
+          titre: 'Le relais nginx n’a pas de jeton valide',
+          detail: 'L’API répond 401 à une requête que le relais était censé signer. Le fichier de jeton de nginx, sur le VPS, ne correspond plus à celui de l’API. Ce n’est pas à vous de le saisir.',
+        }]);
+        return;
       }
       ecritJeton('');
       demanderJeton('Jeton refusé par l’API.');
       return;
     }
-    if (!r.ok) throw new Error(CFG.chemin + ' → ' + r.status);
+    if (!r.ok) return;
     const corps = await r.json();
-    // L'API enveloppe sa réponse : { horodatage, ageS, perime, donnees }.
-    // La page accepte les deux formes — enveloppée ou brute — pour rester la
-    // MÊME page sur le VPS et sur Hostinger.
-    rendre(corps && corps.donnees ? corps.donnees : corps);
-  } catch (err) {
-    const v = $('verdict');
-    v.className = 'verdict ko';
-    $('mot').textContent = 'ÉTAT ILLISIBLE';
-    // Une page qui n'atteint pas son backend doit le dire, pas rester figée sur
-    // les derniers chiffres comme s'ils étaient encore vrais.
-    //
-    // 🔴 « Failed to fetch » NE NOMME RIEN. C'est le seul message que le
-    // navigateur donne au JavaScript quand c'est LUI qui a jeté la réponse :
-    // origine refusée par l'API (CORS), nom non résolu, ou blocage local. La
-    // vraie raison n'est que dans la console. Le 02/12/2026 la page était
-    // chargée depuis `www.ciamcapital.org`, une origine que l'API
-    // n'autorisait pas — et ce message a coûté une heure de recherche. On
-    // écrit donc l'origine et la cible, les deux seules choses que la page
-    // connaisse de son propre appel.
-    const detail = String(err && err.message ? err.message : err);
-    $('pourquoi').textContent = detail === 'Failed to fetch'
-      ? `${CFG.api || 'le relais'} injoignable depuis ${location.origin} — origine refusée par l'API, nom non résolu, ou blocage local (la console le dit)`
-      : detail;
+    // L API enveloppe : { horodatage, ageS, perime, donnees }. La page accepte
+    // les DEUX formes — enveloppée ou brute — pour rester la MÊME page sur le
+    // VPS et sur Hostinger.
+    const d = corps && corps.donnees ? corps.donnees : corps;
+    peindreCompte(d);
+    const t = new Date(d.horodatage || corps.horodatage).getTime();
+    const age = isFinite(t) ? Math.round((Date.now() - t) / 1000) : null;
+    // 🔴 Un relevé vieux de plus de 90 s n est plus un relevé : une page qui
+    // montre du vieux sans le dire est le pire des mensonges.
+    $('compteAge').textContent = age === null ? 'âge inconnu'
+      : age > 90 ? 'RELEVÉ DE ' + age + ' S — le générateur ne tourne probablement plus'
+      : 'relevé il y a ' + age + ' s';
+  } catch { /* le flux live reste la source principale ; ce bloc est secondaire */ }
+}
+
+// ══════════════════════════════════════════════════════════ le pouls
+function peindrePouls(vif, texte) {
+  $('pouls').classList.toggle('pouls--vif', Boolean(vif));
+  $('poulsTexte').textContent = texte;
+}
+
+function peindre(e) {
+  dernierEtat = e;
+  peindreArmement(e);
+  peindreBilan(e);
+  peindreReglages(e);
+  peindreMarches(e);
+
+  const f = e.flux || {};
+  $('piedFlux').textContent =
+    'flux de la place ' + (f.vivant ? 'vivant' : 'MUET') + ' · ' + nb(f.trames, 0) + ' trames · silence '
+    + (vide(f.silenceMs) ? TIRET : Math.round(f.silenceMs) + ' ms')
+    + ' · ' + nb(f.carnets, 0) + ' carnet(s) · ' + nb(f.reconnexions, 0) + ' reconnexion(s)'
+    + ' · état daté de ' + String(e.horodatage || '').slice(11, 19);
+
+  const ennuis = [];
+  if (e.ennuiReglages) ennuis.push({ titre: 'Réglages', detail: e.ennuiReglages });
+  if (e.coupeCircuit) ennuis.push({ titre: 'Coupe-circuit', detail: e.coupeCircuit + ' — seul un redémarrage le lève.' });
+  if (f.vivant === false) {
+    ennuis.push({
+      titre: 'Le flux de la place est muet',
+      detail: 'Le moteur ne reçoit plus de trames. Il ne peut rien décider : les carnets ne sont plus exploitables, et il refuse de poster dessus.',
+    });
+  }
+  if (e.passeurPresent === false) {
+    ennuis.push({
+      doux: true,
+      titre: 'Aucun passeur d’ordres',
+      detail: 'Le moteur observe, décide et journalise, mais il ne peut rien poster : aucune clé lisible sur la machine, ou la porte d’identité l’a refusée.',
+    });
+  }
+  montrerEnnuis(ennuis);
+}
+
+// ══════════════════════════════════════════════════════════ LE FLUX LIVE
+//
+// 🔴 PAS `EventSource` : il ne sait pas envoyer `Authorization`, et le jeton
+// n a RIEN à faire dans une URL — journaux de nginx, journaux de Cloudflare,
+// historique du navigateur. On lit donc le corps en streaming avec `fetch` et
+// on découpe le SSE à la main. Au passage ça nous donne la maîtrise de la
+// reconnexion, qu `EventSource` fait dans notre dos.
+let recule = 1000;
+let fluxEnCours = false;
+
+function messageReseau(err) {
+  const detail = String(err && err.message ? err.message : err);
+  // 🔴 « Failed to fetch » NE NOMME RIEN. C est le seul message que le
+  // navigateur donne au JavaScript quand c est LUI qui a jeté la réponse :
+  // origine refusée par l API (CORS), nom non résolu, ou blocage local. La
+  // vraie raison n est que dans la console. Le 02/12/2026, la page était
+  // chargée depuis `www.ciamcapital.org`, une origine que l API n autorisait
+  // pas — et ce message a coûté une heure. On écrit donc l origine et la
+  // cible, les deux seules choses que la page connaisse de son propre appel.
+  if (detail === 'Failed to fetch' || detail === 'NetworkError when attempting to fetch resource.') {
+    return (CFG.api || 'le relais nginx') + ' injoignable depuis ' + location.origin
+      + ' — origine refusée par l’API, nom non résolu, ou blocage local. La console du navigateur le dit.';
+  }
+  return detail;
+}
+
+async function suivreFlux() {
+  if (fluxEnCours) return;
+  fluxEnCours = true;
+  try {
+    for (;;) {
+      if (CFG.jetonRequis && !litJeton()) { peindrePouls(false, 'jeton requis'); return; }
+      let r;
+      try {
+        peindrePouls(false, 'connexion…');
+        r = await fetch(BASE + CFG.cheminFlux, { cache: 'no-store', headers: entetes({ accept: 'text/event-stream' }) });
+      } catch (err) {
+        peindrePouls(false, 'injoignable');
+        montrerEnnuis([{ titre: 'Flux injoignable', detail: messageReseau(err) }]);
+        await attendre();
+        continue;
+      }
+
+      if (r.status === 401) {
+        peindrePouls(false, 'jeton refusé');
+        // Même asymétrie que pour le compte : servie par le VPS, la page ne
+        // réclame rien — c est le relais qui est en panne.
+        if (!CFG.jetonRequis) {
+          montrerEnnuis([{
+            titre: 'Le relais nginx n’a pas de jeton valide',
+            detail: 'L’API répond 401 au flux. Le fichier de jeton de nginx, sur le VPS, ne correspond plus à celui de l’API.',
+          }]);
+          await attendre();
+          continue;
+        }
+        ecritJeton('');
+        demanderJeton('Jeton refusé par l’API.');
+        return;
+      }
+      if (!r.ok || !r.body) {
+        peindrePouls(false, 'flux ' + r.status);
+        montrerEnnuis([{
+          titre: 'Le flux a répondu ' + r.status,
+          detail: r.status === 503
+            ? 'L’API joint le monde mais pas le moteur. Le conteneur du moteur est peut-être arrêté.'
+            : 'Nouvelle tentative dans quelques secondes.',
+        }]);
+        await attendre();
+        continue;
+      }
+
+      recule = 1000;
+      peindrePouls(true, 'live');
+
+      const lecteur = r.body.getReader();
+      const decodeur = new TextDecoder();
+      let tampon = '';
+      try {
+        for (;;) {
+          const pas = await lecteur.read();
+          if (pas.done) break;
+          tampon += decodeur.decode(pas.value, { stream: true });
+          // Une trame SSE se termine par une ligne VIDE. On garde le reste du
+          // tampon : une trame peut arriver coupée en deux morceaux TCP, et la
+          // découper sur « \n » seul casserait un JSON en deux.
+          let coupe = tampon.indexOf('\n\n');
+          while (coupe !== -1) {
+            traiterTrame(tampon.slice(0, coupe));
+            tampon = tampon.slice(coupe + 2);
+            coupe = tampon.indexOf('\n\n');
+          }
+          // Garde-fou : une trame qui ne se terminerait jamais ferait grossir
+          // le tampon sans fin.
+          if (tampon.length > 4_000_000) tampon = '';
+        }
+      } catch { /* coupure : on reconnecte */ }
+
+      peindrePouls(false, 'déconnecté');
+      await attendre();
+    }
+  } finally {
+    fluxEnCours = false;
   }
 }
-relire();
-setInterval(relire, 10_000);
+
+let journalTrie = false;
+
+function traiterTrame(trame) {
+  let genre = 'message';
+  const donnees = [];
+  for (const ligne of trame.split('\n')) {
+    // Les lignes commençant par « : » sont des commentaires : c est le
+    // battement qui garde la ligne ouverte à travers nginx et Cloudflare.
+    if (!ligne || ligne.charAt(0) === ':') continue;
+    if (ligne.indexOf('event:') === 0) genre = ligne.slice(6).trim();
+    else if (ligne.indexOf('data:') === 0) donnees.push(ligne.slice(5).trim());
+  }
+  if (donnees.length === 0) return;
+  let corps;
+  try {
+    corps = JSON.parse(donnees.join('\n'));
+  } catch {
+    return;
+  }
+
+  if (genre === 'ETAT' && corps && corps.horodatage) {
+    peindre(corps);
+    // L état complet porte le journal : on le rejoue à l arrivée pour qu une
+    // page qui se charge ne voie pas un écran vide. Le tableau arrive du plus
+    // récent au plus ancien ; on le parcourt à l envers puis on remet le plus
+    // récent en haut, une seule fois.
+    const j = (corps.journal || []).slice().reverse();
+    for (const ev of j) ajouterLigne(ev, false);
+    if (!journalTrie && j.length) {
+      const hote = $('journalCorps');
+      const lignes = Array.prototype.slice.call(hote.children).reverse();
+      hote.textContent = '';
+      for (const l of lignes) hote.append(l);
+      journalTrie = true;
+    }
+    return;
+  }
+  if (corps && corps.genre && corps.t) ajouterLigne(corps, true);
+}
+
+async function attendre() {
+  await new Promise(function (r) { setTimeout(r, recule); });
+  // Recul exponentiel plafonné à 15 s : on ne martèle pas une API en panne, et
+  // on ne met pas deux minutes à revenir quand elle guérit.
+  recule = Math.min(recule * 2, 15000);
+}
+
+// ══════════════════════════════════════════════════════════ le jeton
+function demanderJeton(message) {
+  jetonDemande = true;
+  const hote = $('ennuis');
+  hote.textContent = '';
+  const c = elt('div', 'ennui');
+  c.append(elt('p', 'ennui__titre', 'Jeton requis'));
+  if (message) c.append(elt('p', undefined, message));
+  c.append(elt('p', 'champ__aide',
+    'Ce tableau de bord montre le solde, les positions et l’interrupteur du moteur : le publier serait livrer le livre à qui trouve l’URL. Le jeton n’est pas dans le site — il vit sur le VPS, et il est gardé dans CE navigateur seulement.'));
+  const f = elt('form');
+  f.style.cssText = 'display:flex;gap:var(--g-sm);margin-top:var(--g-sm);flex-wrap:wrap';
+  const i = elt('input', 'jetonchamp');
+  i.type = 'password';
+  i.required = true;
+  i.autocomplete = 'current-password';
+  i.placeholder = 'jeton de l’API';
+  i.setAttribute('aria-label', 'jeton de l’API');
+  i.style.flex = '1 1 220px';
+  const b = elt('button', 'bouton bouton--lime', 'Entrer');
+  b.type = 'submit';
+  f.append(i, b);
+  f.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    const v = i.value.trim();
+    if (!v) return;
+    ecritJeton(v);
+    jetonDemande = false;
+    $('ennuis').textContent = '';
+    recule = 1000;
+    void chargerBornes();
+    void relireCompte();
+    void suivreFlux();
+  });
+  c.append(f);
+  hote.append(c);
+  i.focus();
+}
+
+function piedDePage() {
+  const p = $('piedJeton');
+  p.textContent = '';
+  if (!CFG.jetonRequis) return;
+  const b = elt('button', undefined, 'Oublier le jeton de ce navigateur');
+  b.type = 'button';
+  b.addEventListener('click', function () { ecritJeton(''); demanderJeton(''); });
+  p.append(' · ', b);
+}
+
+// ══════════════════════════════════════════════════════════ le demarrage
+piedDePage();
+if (CFG.jetonRequis && !litJeton()) {
+  demanderJeton('');
+} else {
+  void chargerBornes();
+  void relireCompte();
+  void suivreFlux();
+}
+// Le compte vient du cache LENT de l API (requête signée + RPC + data-api) :
+// il se relit toutes les 20 s. Tout le reste est poussé par le moteur.
+setInterval(function () { void relireCompte(); }, 20_000);
 </script>
 </body>
 </html>

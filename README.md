@@ -44,26 +44,202 @@ Conséquences directes :
 sur une jambe dans un marché qui bouge de 26 cents la minute. On chassait 1 cent, on peut en
 perdre 50. **Le bot se juge sur sa vitesse à sortir d'une jambe seule, pas à entrer.**
 
-Et l'on **rejoint** la file derrière la profondeur existante. Que la marge existe ne dit pas
-qu'on sera servi des deux côtés : **c'est la seule inconnue qui reste**, et elle se mesure en
-rejouant les trames enregistrées, pas en engageant de l'argent.
+Le moteur le traite en **hybride** (décision de Raoul, 2 décembre 2026) : les deux jambes en
+maker ; si une seule est servie, on **prend** la jambe opposée — mais seulement si l'opération
+reste gagnante frais takers déduits. Sinon on coupe à l'échéance.
+
+🔴 **Et le gain d'une complétion ne dépend PAS de la marge visée à l'entrée**, mais du prix
+auquel la jambe opposée se laisse prendre **maintenant** :
+`gain = 1 − prixPayé − prixOpposé − 0,05 × prixOpposé × (1 − prixOpposé)`. « La marge était de
+2 cents donc compléter paie » est faux si le carnet a bougé entre-temps. La formule vit dans
+`src/reglages.ts`, avec les réglages, parce qu'elle décide d'engager de l'argent.
+
+## 🔴 LA MESURE QUI CONTREDIT LA STRATÉGIE (2 décembre 2026)
+
+L'inconnue qui restait — « sera-t-on servi des deux côtés ? » — est **mesurée**, par
+`src/simuler-file.ts`, qui pose des paires **hypothétiques** et suit leur place dans la file
+réelle. Aucun ordre, aucune clé. Les deux tirs, 24 minutes, ~833 000 trames :
+
+| configuration | occasions évaluées | paires posées | servies des 2 côtés | file parcourue |
+|---|---|---|---|---|
+| `decalageTicks: 0` (au meilleur achat) | 5 marchés | 5 | **0** | **0 %** |
+| `decalageTicks: -1` (on améliore d'un tick) | **3 308** | **0** | — | — |
+
+🔴 **Au meilleur achat, on n'est jamais servi.** Pas une paire sur 5 marchés complets, et surtout
+**« file parcourue 0 % »** : pas *un seul échange à notre prix* pendant toute la vie du marché.
+Un ordre posé au touch est laissé sur place dès que le marché bouge, et la profondeur devant nous
+(72 paires en médiane) ne se consomme pas en 300 s.
+
+🔴 **Et la marge EST le budget d'amélioration.** Pour passer devant la file il faut améliorer le
+meilleur achat, ce qui coûte un cent **par jambe**. Or la marge vaut `100 − achatYES − achatNO` :
+améliorer les deux jambes d'un tick consomme donc **exactement 2 cents de marge**. À 1 cent de
+marge — 75 % du temps — on a le choix entre rester au fond d'une file qui ne bouge pas, ou passer
+devant pour un gain **nul**. Jamais les deux. Sur 3 308 occasions, la marge après amélioration
+n'a **pas une seule fois** atteint 1 cent.
+
+⚠️ **Pire : une jambe n'a souvent aucune place pour s'améliorer.** Relevé réel —
+`YES 0,34 / 0,36` et `NO 0,65 / 0,66` : on peut poser à 0,35 sur YES, mais sur NO le meilleur
+achat **touche** la meilleure vente. Améliorer y croiserait le carnet, donc nous rendrait taker,
+donc perdant. Le simulateur le refuse, et c'est pour ça qu'il ne pose rien.
+
+⚠️ **Et en tête de file on subit la sélection adverse** : on est servi quand un taker informé
+vend dans notre cotation, c'est-à-dire au moment où on a tort. Le simulateur ne peut pas le
+voir — il suppose que notre présence ne change pas le comportement des autres. Son taux de
+remplissage en tête de file est donc un **majorant**, pas une prévision.
+
+**Conséquence pratique : ne pas armer sur `btc-updown-5m` en espérant le cent.** Le moteur est
+écrit, éprouvé et branché ; ce qui manque n'est pas du code, c'est un marché où la marge dépasse
+le coût d'entrée dans la file. Les pistes, par ordre de coût : les fenêtres à marge large
+(≥ 3 cents, 11 % de la phase finale), les **autres familles de marchés** — le taker y est à 0,01
+au lieu de 0,05, et les files y sont peut-être plus minces — et le **Maker Rebates Program**,
+jamais touché sur ce compte, qui est un revenu ne dépendant pas d'être servi des deux côtés.
 
 ## Structure
 
 ```
-sondes/     sondes ponctuelles en lecture seule (aucune clé)
+sondes/     sondes ponctuelles en lecture seule (aucune clé, sauf mention)
 src/place.ts        adresses, constantes mesurées, découverte des marchés, calcul des marges
+src/carnet.ts       le carnet COMPLET par jeton + NOTRE PLACE DANS LA FILE, en deux bornes
+src/reglages.ts     le contrat page <-> moteur, ses bornes, et les deux formules d économie
+src/ordres.ts       LE PASSEUR : signe, poste les deux jambes en un appel, annule
+src/moteur.ts       LE MOTEUR : décide, pose, suit la file, solde. Sert /flux (SSE), /etat, /sante
+src/simuler-file.ts LE SIMULATEUR : paires hypothétiques, mesure du taux de remplissage réel
+src/api.ts          l API publique : relaie le flux, lit/écrit les réglages, porte l interrupteur
+src/etat.ts         le relevé LENT (solde, bilan de la place, portes) — requête signée + RPC
 src/enregistreur.ts enregistre le flux WSS BRUT + rapport de découverte du protocole
 src/analyser.ts     rejoue un enregistrement : frais réels, distribution de la marge, profondeur
 src/collecteur.ts   COLLECTE CONTINUE : agrégat par minute + trames compactes gzippées, /sante
-sondes/connecter.mjs  connecte le compte et dérive les identifiants CLOB (ne passe aucun ordre)
-sondes/sonde-compte.mjs       type de portefeuille, soldes, bilan réel — sans aucune clé
-sondes/sonde-approbations.mjs les approbations du CLOB, lues sur la chaîne
+sondes/connecter.mjs    connecte le compte et dérive les identifiants CLOB (ne passe aucun ordre)
+sondes/sonde-carnet.mjs tranche la sémantique de `price_change` : absolue ou delta ?
+sondes/sonde-signature.mjs chiffre la signature et l annulation — SIGNE mais NE POSTE RIEN
+sondes/sonde-compte.mjs        type de portefeuille, soldes, bilan réel — sans aucune clé
+sondes/sonde-approbations.mjs  les approbations du CLOB, lues sur la chaîne
 donnees/    enregistrements .jsonl (gitignorés)
   agregat/<jour>.jsonl       une ligne par marché et par minute. Minuscule, gardé pour toujours.
-  trames/<jour>T<h>.jsonl.gz deltas de carnet + échanges, ~720 Mo/jour, purgés à 14 jours.
-web/        la page de surveillance + etat.json (écrit par src/etat.ts)
+  trames/<jour>T<h>.jsonl.gz ancres `B` + deltas `C` + échanges `E`, purgés à 14 jours.
+reglages/   reglages.json — le SEUL canal de la page vers le moteur (volume compose à part)
+web/        la page de surveillance, tout en live (SSE) + etat.json (écrit par src/etat.ts)
 ```
+
+## Le carnet, la file, et la milliseconde
+
+**Tout ce qui suit est mesuré le 2 décembre 2026.** Les sondes sont au dépôt, rejouables.
+
+### La sémantique du carnet (`sondes/sonde-carnet.mjs`)
+
+🟢 **`size` d'un `price_change` est la taille TOTALE du niveau, pas un delta.** On ne l'a pas
+deviné : le carnet est reconstruit **des deux façons** depuis un instantané, puis chaque
+reconstruction est confrontée à l'instantané suivant. 418 confrontations, 67 270 changements →
+**16 niveaux faux** en lecture absolue contre **10 754** en delta. (2ᵉ relevé : 1 994
+confrontations, 95 454 changements, 134 contre 28 810. Même verdict.)
+
+🟢 **Un instantané `book` arrive toutes les 0,2 s par jeton** (210 en 45 s), avec jusqu'à 99
+niveaux. Le ré-ancrage est donc quasi continu : les deltas ne servent qu'à combler les 200 ms
+entre deux instantanés — exactement l'échelle visée.
+
+🔴 **Les deux jetons d'un même marché partagent un long préfixe** (`752138281968…` pour les deux
+jambes). Tronquer un id de jeton pour l'afficher ou le comparer **confond les deux côtés**.
+
+🔴 **L'ordre des niveaux est piégeux** : le SDK documente les `bids` en ordre **croissant** et les
+`asks` en ordre **décroissant** — le meilleur niveau est le **dernier** du tableau. Mesuré :
+`premier bid = 0,01, dernier = 0,65`. `src/carnet.ts` prend donc le max et le min, jamais `[0]`.
+
+### Notre place dans la file, et pourquoi c'est un INTERVALLE
+
+Le flux publie des tailles **agrégées** par niveau. Quand un niveau maigrit, rien ne dit si c'est
+un **échange** (qui consomme par l'avant, donc nous rapproche) ou une **annulation**, dont on
+ignore la position. Afficher un seul nombre serait prétendre savoir. `PlaceEnFile` tient donc
+**deux bornes** — annulations supposées derrière (pessimiste) ou devant (optimiste) — et la page
+affiche l'intervalle. Ce qui est **factuel**, c'est notre remplissage : il vient du canal `user`
+et de `sizeMatched`, pas de cette estimation.
+
+🟢 **Et le carnet se vérifie lui-même.** Chaque `price_change` porte `best_bid` et `best_ask` :
+on les confronte à notre reconstruction. Un désaccord **désancre** le carnet, qui redevient
+inexploitable jusqu'au prochain instantané — 200 ms au pire. Sans ce témoin, un carnet faux
+afficherait une file fausse sans rien dire.
+
+### Le budget de temps (`sondes/sonde-signature.mjs`, qui SIGNE mais ne poste rien)
+
+| | |
+|---|---|
+| signature d'un ordre, à chaud | **2,4 ms** — locale, aucun réseau |
+| aller-retour vers la place, depuis le VPS | ~32 ms (83 ms depuis le poste) |
+| **trame → ordre posé, depuis le VPS** | **~35 ms** |
+| `cancelMarketOrders` | 212 ms d'ici, donc ~80 ms du VPS — la défense |
+
+🟢 **Aucun stock d'ordres à pré-signer** : signer coûte 2,4 ms, on signe à la pose.
+
+🔴 **MAIS le coût à froid est PAR MARCHÉ, pas par processus** — 164 ms sur un marché jamais vu,
+contre 2,5 ms sur la **seconde jambe du même** marché. `createLimitOrder` interroge
+`clob/markets-by-token/<id>` pour le tick et le negRisk, et met en cache par marché. Les marchés
+tournant toutes les 300 s, la première pose d'un marché neuf arriverait **57 fois trop tard**. Le
+moteur **chauffe** donc les deux jetons dès la découverte (un ordre signé puis jeté, qui ne part
+jamais). Vérifié en marche : `193 ms / 3,1 ms / 205,7 ms / 4,3 ms`.
+
+⚠️ **J'avais d'abord conclu « coût par processus »**, en n'ayant testé que la seconde jambe du
+même marché — qui partage le cache. Il a fallu un **second marché** pour voir la vérité.
+
+## Les trois règles du passeur d'ordres
+
+🔴 **1. `postOnly: true` sur toute jambe maker.** La marge taker est négative (−1,05 cent mesuré) :
+être pris pour un taker par accident transforme un cycle gagnant en perte. Avec `postOnly`, la
+place **refuse** l'ordre (`post_only_would_cross`) — rien plutôt qu'une perte. La seule exception
+est la complétion volontaire d'une jambe seule, qui passe par `prendre()`, lequel le dit dans son
+nom. Et si un ordre `postOnly` rendait quand même `status: matched`, le moteur **crie** : ça
+voudrait dire qu'on a payé des frais takers contre notre gré.
+
+🔴 **2. La porte d'armement est un PRÉDICAT, dans le passeur.** Pas un booléen posé ailleurs.
+Raison vécue, trouvée le 2 décembre avant le premier tir : la première version ouvrait le passeur
+avec `arme: true` en laissant un autre drapeau décider, et la branche « à blanc » du moteur
+appelait quand même `poserPaire()` — **le mode à blanc postait de vrais ordres**. Avec un
+prédicat consulté à chaque appel, la décision ne vit plus à deux endroits.
+
+🔴 **3. L'annulation n'est PAS derrière cette porte.** Même bug, autre bout : désarmer rend le
+prédicat faux *avant* l'appel, donc « éteindre » ne retirait **rien** et les cotations restaient
+vivantes au carnet sans personne pour suivre leur file. La garde juste est « ce processus a-t-il
+déjà posté ? ».
+
+Et un **plafond de cadence dur** (60 ordres/min par défaut) vit dans le passeur, parce que c'est
+le seul passage obligé : une boucle qui s'emballe peut poster à 35 ms l'unité.
+
+## Le tableau de bord, en direct
+
+Tout est poussé : le moteur publie son **état complet chaque seconde** et chaque **événement à
+l'instant où il arrive**, en SSE. Seul le bloc « Compte » (solde, bilan de la place, portes) vient
+du cache lent de l'API, parce qu'il coûte plusieurs secondes à relever.
+
+🔴 **Le flux descendant est en SSE, pas en WebSocket, et c'est un choix.** Zéro dépendance (un
+serveur WebSocket n'existe pas dans Node, seulement un client), aucun framing fait à la main dans
+le chemin de l'argent, et ça traverse nginx et Cloudflare. L'**armement**, lui, est un `POST`
+authentifié : on veut une trace auditable de « qui a armé, et quand », pas une trame anonyme.
+
+🔴 **`EventSource` ne sait PAS envoyer `Authorization`.** Et mettre le jeton dans l'URL est exclu
+(journaux nginx, journaux Cloudflare, historique du navigateur). La page lit donc le flux en
+`fetch` + `ReadableStream`, avec un parseur SSE écrit dedans. **Ne pas « simplifier » vers
+`EventSource` :** ça obligerait à remettre le jeton dans l'URL.
+
+🔴 **Et nginx doit poser trois directives, sinon le direct n'est pas direct.**
+`proxy_buffering off` (sinon la réponse part par blocs de quelques kilo-octets et la page semble
+gelée), `proxy_read_timeout 3600s` (un flux SSE reste ouvert et peut rester muet ; les 15 s du
+relais normal le couperaient toutes les 15 secondes), et `gzip off` (la compression à la volée
+garde les octets en attente d'un bloc — même panne, autre porte). Tout est dans
+`deploiement/nginx-ciam.conf`.
+
+### Le réglage, et l'asymétrie de l'interrupteur
+
+Le **fichier de réglages est le seul canal** de la page vers le moteur : l'API l'écrit
+atomiquement, le moteur le relit chaque seconde. Il survit à un redémarrage, et « qui a armé, et
+quand » y est lisible. L'armement coûte donc au plus une seconde.
+
+🔴 **Échouer fermé.** Fichier absent, illisible, ou champ hors bornes ⇒ on retombe sur un défaut
+qui porte `arme: false`. Et `POST /v1/armer {arme:true}` est **refusé en 409** si les réglages
+n'ont jamais été enregistrés : sinon on armerait sur une taille et un seuil que personne n'a
+choisis. **Désarmer, en revanche, est toujours permis** — un bouton d'arrêt ne doit jamais
+dépendre de l'état d'un fichier.
+
+Dans la page, **armer demande deux gestes** avec les réglages récapitulés entre les deux ;
+**éteindre en demande un**. Un clic distrait ne doit pas suffire à engager de l'argent, et un
+bouton d'arrêt difficile à presser n'est pas un bouton d'arrêt.
 
 ## Le compte, et les deux pièges de l'authentification
 
@@ -91,10 +267,30 @@ mentirait en silence ; `src/analyser.ts` est écrit contre des trames réelles.
 ## Commandes
 
 ```bash
+# --- observer, sans aucune clé -----------------------------------------
 node sondes/sonde-ensemble-complet.mjs   # la marge YES+NO, en direct
-node src/enregistreur.ts 180             # enregistre 180 s de flux
+node sondes/sonde-carnet.mjs 120         # tranche la sémantique de price_change
+node src/enregistreur.ts 180             # enregistre 180 s de flux brut
 node src/analyser.ts donnees/brut-*.jsonl
+
+# --- LE CHIFFRE QUI DÉCIDE : paires hypothétiques, aucun ordre ---------
+#     minutes, seuil en cents, parts/jambe, décalage en ticks
+node src/simuler-file.ts 12 1 5 0        # au meilleur achat  -> 0 servie (mesuré)
+node src/simuler-file.ts 12 1 5 -1       # on améliore d un tick -> 0 posable (mesuré)
+
+# --- avec la clé. La sonde SIGNE mais ne poste RIEN. -------------------
+node --env-file=.env sondes/sonde-signature.mjs
+
+# --- le moteur, DÉSARMÉ (aucun fichier de réglages = aucun ordre) ------
+node --env-file=.env src/moteur.ts       # /flux (SSE), /etat, /sante sur le 8093
+node --env-file=.env src/api.ts          # relaie le flux, porte l interrupteur
 ```
+
+🔴 **Le moteur démarre toujours désarmé**, et il le reste tant que `reglages.json` n'existe pas :
+le repli porte `arme: false`. Pour l'armer, il faut passer par la page — ou écrire le fichier.
+Pour l'éprouver **sans aucun risque**, l'armer avec `margeMiniCents: 50` : la marge mesurée vaut
+1 cent (13 au maximum), donc aucune occasion ne peut qualifier. C'est ainsi que le chemin
+d'armement a été vérifié le 2 décembre 2026 — `peutAgir: true`, et zéro ordre.
 
 ## Déploiement
 
@@ -262,6 +458,16 @@ Origin à Let's Encrypt, et le détail du vhost, sont dans l'en-tête de
    `Access-Control-Allow-Origin: https://ciamcapital.org`, preflight **204**, `authorization`
    autorisé, **un seul** en-tête.
 
+   🔴 **Mais Hostinger ne respecte pas le `no-cache` du `.htaccess` sur les `.js`** :
+   `config.js` y est servi en `Cache-Control: max-age=14400` avec un `expires` à **+7 jours**,
+   là où l'`index.html` obtient bien `no-cache` (mesuré le 2 décembre 2026, même `FilesMatch`).
+   Et le symptôme est le pire possible : `window.CIAM` absent ou périmé fait retomber la page
+   sur son défaut codé en dur (`jetonRequis: false`), donc **plus aucun formulaire de jeton**
+   et un `fetch` de `etat.json` en 404 — « je ne vois pas où mettre le jeton ». Depuis **015**,
+   le lien de la page porte l'empreinte du contenu (`config.js?h=…`), et l'`index.html` étant
+   `no-cache` des deux côtés, une URL qui change ne peut pas sortir d'un cache. ⚠️ Pour une page
+   déjà ouverte avant 015 : **Ctrl+Maj+R** une fois, sinon le vieux `config.js` tient 4 h.
+
 ⚠️ `API_JETON` **vide, ou de moins de 24 caractères** ⇒ `src/api.ts` **REFUSE DE DÉMARRER**
 (`process.exit(1)`) : il ne sert pas « tout en 401 », il ne sert rien du tout. Le jeton vit dans
 `secrets.env` sur le VPS, et la CI le signale en `::warning::` s'il manque. Aucune coordonnée du
@@ -348,10 +554,42 @@ lancer **avant** d'avoir posé `TUNNEL_TOKEN` le ferait redémarrer en boucle.
 
 ## Ce qu'il reste
 
-- [ ] **Simulateur de file** : rejouer les trames en suivant la position d'un ordre hypothétique
-      dans la file, pour mesurer la probabilité d'être servi — et surtout celle de rester à une
-      seule jambe. Rien n'avance avant ce chiffre.
-- [ ] Règle de sortie de jambe seule, avec échéance dure avant l'expiration.
+- [x] **Simulateur de file** — `src/simuler-file.ts`, et **son verdict est négatif** : 0 paire
+      servie au meilleur achat, 0 paire posable en améliorant. Voir la section « LA MESURE QUI
+      CONTREDIT LA STRATÉGIE ». C'est le chiffre qui bloquait tout, et il dit non.
+- [x] **Carnet complet et place dans la file** — `src/carnet.ts`, en deux bornes, avec
+      auto-vérification contre le haut de carnet annoncé par le flux.
+- [x] **Passeur d'ordres** — `src/ordres.ts`. `postOnly` partout, porte en prédicat, plafond de
+      cadence, annulation hors porte. Signature mesurée à 2,4 ms, chauffe par marché.
+- [x] **Moteur hybride** — `src/moteur.ts`. Éprouvé en marche le 2 décembre 2026 : 63 min à
+      blanc, 100 881 trames, zéro ordre ; puis armement réel vérifié en 4 s avec un seuil
+      inatteignable, et désarmement qui retire.
+- [x] **Flux live + réglages + interrupteur** — `src/api.ts`, `/v1/flux` en SSE relayé,
+      `/v1/reglages`, `/v1/armer`. Les quatre portes éprouvées (401 sans jeton, refus nommés,
+      409 sans réglages, 405 hors des deux routes d'écriture).
+- [x] **Front refait au registre yerbatsede**, tout en live. Le constructeur du dist passe ses
+      portes (aucun secret, empreinte de `config.js` posée).
+
+**Ce qui reste, et dans cet ordre :**
+
+- [ ] 🔴 **Trouver un marché où la stratégie existe.** C'est le seul vrai blocage, et il n'est
+      pas logiciel. `src/simuler-file.ts` accepte déjà seuil, taille et décalage : le rejouer sur
+      d'autres familles (taker à 0,01 au lieu de 0,05, files peut-être plus minces) avant
+      d'écrire une ligne de plus.
+- [ ] **Chiffrer le Maker Rebates Program.** Jamais touché sur ce compte (`maker_rebate = 0,00`).
+      C'est un revenu qui ne dépend **pas** d'être servi des deux côtés — donc il survit au
+      verdict ci-dessus. Barème par palier non encore relevé.
+- [ ] 🔴 **La VENTE n'est pas implémentée.** Le passeur n'achète que (`side: BUY`). Couper une
+      jambe seule exige `side: SELL` : aujourd'hui le moteur journalise la coupe et **porte** la
+      jambe jusqu'à la résolution, ce qui est la perte **maximale**, pas la perte coupée. À
+      écrire avant tout armement réel sur un marché où l'on serait effectivement servi.
+- [ ] **Re-mesurer le taux taker.** Tension non résolue : la doc annonce 0,05 sur BTC 5m, mais
+      les 472 échanges du 30 novembre portaient tous `fee_rate_bps = "0"`. Le canal `user` du
+      moteur lit désormais `feeRateBps` sur **nos** échanges : le premier échange réel tranchera.
+- [ ] **Déployer le service `moteur`** : le `docker-compose.yml` le porte (volume `./reglages`
+      séparé, car `./donnees` est monté en lecture seule pour l'API), mais
+      `.github/workflows/collecteur.yml` ne le démarre pas encore — il nomme `collecteur api`.
+      ⚠️ Le compose et le vhost n'ont pas pu être validés depuis le poste : `docker` n'y est pas.
 - [ ] **Poser le vhost de l'API** : certificat Origin en place, puis `git push origin master`,
       puis `node sondes/sonde-api-publique.mjs` vert sur ses quatre points.
 - [x] **Front de surveillance (Hostinger)** : **en ligne** le 2 décembre 2026 sous

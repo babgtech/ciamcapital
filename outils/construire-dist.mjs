@@ -13,6 +13,7 @@
 // trois choses — copier, ecrire la configuration, et REFUSER de produire un
 // build qui contiendrait un secret.
 import { mkdir, readFile, writeFile, rm, readdir } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 
 const racine = new URL('../', import.meta.url);
@@ -35,9 +36,9 @@ if (!/^https:\/\//.test(api)) {
 await rm(DIST, { recursive: true, force: true });
 await mkdir(DIST, { recursive: true });
 
-// 1. La page, telle quelle. C est la MEME que celle servie par le VPS.
+// 1. La page. Elle s ecrit PLUS BAS : son lien vers config.js doit porter
+// l empreinte du config qu on vient d ecrire (voir l etape 2 bis).
 const page = await readFile(`${SOURCE}index.html`, 'utf8');
-await writeFile(`${DIST}index.html`, page, 'utf8');
 
 // 2. La configuration — la seule chose qui differe entre les deux hebergements.
 const config = `// Genere par outils/construire-dist.mjs. Ne pas editer a la main.
@@ -45,14 +46,55 @@ const config = `// Genere par outils/construire-dist.mjs. Ne pas editer a la mai
 //
 // 🔴 AUCUN SECRET ICI. Le jeton est saisi par la personne devant l ecran et
 // garde dans son navigateur ; il n est pas dans le site.
+// ⚠️ Depuis Hostinger on parle a l API DIRECTEMENT : les chemins portent donc
+// le prefixe \`v1/\`, la ou la page servie par le VPS passe par des relais nginx
+// aux noms courts (\`flux\`, \`reglages\`, \`armer\`). Meme page, deux configs.
 window.CIAM = {
   api: ${JSON.stringify(api)},
   chemin: 'v1/etat',
+  cheminFlux: 'v1/flux',
+  cheminReglages: 'v1/reglages',
+  cheminArmer: 'v1/armer',
   jetonRequis: true,
   ou: 'Hostinger',
 };
 `;
 await writeFile(`${DIST}config.js`, config, 'utf8');
+
+// 2 bis. LE LIEN VERS config.js PORTE L EMPREINTE DE SON CONTENU.
+//
+// 🔴 MESURE DU 02/12/2026 : Hostinger sert `config.js` avec
+// `Cache-Control: max-age=14400, must-revalidate` et un `expires` a +7 jours —
+// MALGRE le `FilesMatch "\.(html|js)$"` du .htaccess, que l `index.html`, lui,
+// obtient bien en `no-cache`. Un `config.js` modifie resterait donc invisible
+// jusqu a 4 h, et le symptome est le PIRE possible : `window.CIAM` absent ou
+// perime fait retomber la page sur son defaut code en dur
+// (`jetonRequis: false`), donc PLUS AUCUN formulaire de jeton et un fetch de
+// `etat.json` en 404. « Je ne vois pas ou mettre le jeton » — 02/12/2026.
+//
+// L `index.html` etant, lui, en `no-cache` des deux cotes, c est LUI qui porte
+// l empreinte : une URL qui change ne peut pas etre servie depuis un cache.
+const empreinte = createHash('sha256').update(config).digest('hex').slice(0, 8);
+const BALISE = '<script src="config.js"></script>';
+if (!page.includes(BALISE)) {
+  // 🔴 Et la porte verifie que son injection A MORDU. Sans ca, un jour ou la
+  // balise change de forme, ce script produirait un dist SANS empreinte, et
+  // on retomberait exactement ici sans le savoir.
+  L('🔴 web/index.html ne contient plus la balise `' + BALISE + '`.');
+  L("   L empreinte de config.js ne peut pas y etre posee : le cache d Hostinger");
+  L('   masquerait alors toute modification de la configuration.');
+  // Comme la porte aux secrets plus bas : on ne laisse pas un demi-dist
+  // derriere nous. Il ne contiendrait que config.js, et rien ne dirait a
+  // celui qui televerse qu il manque la page et le .htaccess.
+  await rm(DIST, { recursive: true, force: true });
+  L('\n🔴 dist/ SUPPRIME, rien a televerser.');
+  process.exit(1);
+}
+const pageAvecEmpreinte = page.replace(
+  BALISE,
+  `<script src="config.js?h=${empreinte}"></script>`,
+);
+await writeFile(`${DIST}index.html`, pageAvecEmpreinte, 'utf8');
 
 // 3. Le .htaccess.
 // ⚠️ Fichier CACHE : il est le premier a etre oublie lors d un televersement,
@@ -130,6 +172,7 @@ for (const nom of await readdir(DIST)) {
 }
 L(`\n  API visee   : ${api}`);
 L(`  destination : ciamcapital.org/predictions/polymarket/`);
+L(`  config.js    : empreinte ${empreinte} (posee dans le lien de la page)`);
 L('\n🟢 Aucun secret dans le build (4 motifs + les valeurs du .env local).');
 L('⚠️  Televerser AUSSI le .htaccess : il est cache, et son absence ne casse');
 L('    rien de visible — elle laisse le dossier listable et la page en cache.');

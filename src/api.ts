@@ -14,8 +14,17 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { timingSafeEqual, randomUUID } from 'node:crypto';
 import { construire } from './etat.ts';
+import { lire as lireReglages, ecrire as ecrireReglages, valider, BORNES, DEFAUTS } from './reglages.ts';
 
 const PORT = Number(process.env.PORT_API ?? 8090);
+/** Le moteur, en loopback. C est lui qui porte le flux live et l etat vivant. */
+const MOTEUR = process.env.MOTEUR_URL ?? 'http://moteur:8093';
+/**
+ * 🔴 Plafond de taille d un corps POST. Sans lui, une requete peut faire
+ * grossir la memoire du processus qui porte la cle maitresse jusqu a l OOM.
+ * Les reglages tiennent en 400 octets ; 8 ko est dix fois trop genereux.
+ */
+const CORPS_MAX = 8_192;
 /** Periode de recalcul de l etat. Les requetes lisent le cache, jamais Polymarket. */
 const PERIODE_MS = Number(process.env.PERIODE_ETAT_MS ?? 20_000);
 /** Au-dela, le cache est declare perime et l API le DIT au lieu de le cacher. */
@@ -131,6 +140,49 @@ function repondre(res: ServerResponse, code: number, corps: unknown): void {
   res.end(texte);
 }
 
+/**
+ * Lit un corps JSON, borne a `CORPS_MAX`. Rend `{ ok: false }` plutot que de
+ * lever : un corps malforme est une reponse 400, pas une trace de pile.
+ *
+ * 🔴 On coupe la connexion des que le plafond est franchi, au lieu de lire
+ * jusqu au bout puis de refuser : lire 100 Mo pour les jeter les a quand meme
+ * fait entrer en memoire.
+ */
+async function corpsJson(req: IncomingMessage): Promise<{ ok: true; valeur: unknown } | { ok: false; raison: string }> {
+  let total = 0;
+  const morceaux: Buffer[] = [];
+  try {
+    for await (const m of req) {
+      const b = m as Buffer;
+      total += b.length;
+      if (total > CORPS_MAX) {
+        req.destroy();
+        return { ok: false, raison: `corps au-dela de ${CORPS_MAX} octets` };
+      }
+      morceaux.push(b);
+    }
+  } catch (e) {
+    return { ok: false, raison: `lecture interrompue : ${e instanceof Error ? e.message : String(e)}` };
+  }
+  if (total === 0) return { ok: false, raison: 'corps vide' };
+  try {
+    return { ok: true, valeur: JSON.parse(Buffer.concat(morceaux).toString('utf8')) };
+  } catch (e) {
+    return { ok: false, raison: `JSON illisible : ${e instanceof Error ? e.message : String(e)}` };
+  }
+}
+
+/** Interroge le moteur en loopback. Rend `null` s il ne repond pas. */
+async function moteurJson(chemin: string): Promise<unknown | null> {
+  try {
+    const r = await fetch(`${MOTEUR}${chemin}`, { signal: AbortSignal.timeout(4_000) });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch {
+    return null;
+  }
+}
+
 // ----------------------------------------------------------------- les routes
 const DEBUT = Date.now();
 
@@ -148,7 +200,15 @@ async function router(req: IncomingMessage, res: ServerResponse): Promise<void> 
     res.writeHead(204).end();
     return;
   }
-  if (req.method !== 'GET') {
+  // 🔴 Le POST est ouvert ROUTE PAR ROUTE, jamais en bloc. Cette API porte la
+  // cle maitresse et l interrupteur d un bot : la liste ci-dessous est la
+  // surface d ecriture TOTALE, et elle doit pouvoir se lire d un coup d oeil.
+  const POST_AUTORISE = new Set(['/v1/reglages', '/v1/armer']);
+  if (req.method === 'POST' && !POST_AUTORISE.has(chemin)) {
+    repondre(res, 405, { erreur: 'methode_non_autorisee', ecritureAutoriseeSur: [...POST_AUTORISE] });
+    return;
+  }
+  if (req.method !== 'GET' && req.method !== 'POST') {
     repondre(res, 405, { erreur: 'methode_non_autorisee' });
     return;
   }
@@ -180,6 +240,146 @@ async function router(req: IncomingMessage, res: ServerResponse): Promise<void> 
     return;
   }
 
+  // ═══════════════════════════════════════════════════════════════════════
+  // LE VIVANT. Ces routes ne passent PAS par le cache de 20 s : elles parlent
+  // au moteur. Un tableau de bord qui montre un bot en train de poser des
+  // ordres avec 20 secondes de retard est un tableau de bord qui ment.
+  // ═══════════════════════════════════════════════════════════════════════
+
+  // --- LE FLUX LIVE. On RELAIE les octets du moteur, sans les relire.
+  //
+  // 🔴 On ne reserialise RIEN. Un relais qui reparserait le SSE pour le
+  // reemettre pourrait couper une trame au milieu ; un tuyau d octets ne peut
+  // pas. `fetch` rend un ReadableStream web, qu on recopie tel quel.
+  if (chemin === '/v1/flux') {
+    let amont: Response;
+    try {
+      amont = await fetch(`${MOTEUR}/flux`, { headers: { accept: 'text/event-stream' } });
+    } catch (e) {
+      repondre(res, 503, { erreur: 'moteur_injoignable', detail: e instanceof Error ? e.message : String(e) });
+      return;
+    }
+    if (!amont.ok || !amont.body) {
+      repondre(res, 503, { erreur: 'moteur_sans_flux', statut: amont.status });
+      return;
+    }
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      // 🔴 Sans ca, nginx bufferise et la page ne recoit rien avant plusieurs
+      // kilo-octets : un flux « live » qui arriverait par paquets.
+      'x-accel-buffering': 'no',
+    });
+    const lecteur = amont.body.getReader();
+    // Si le navigateur s en va, on lache l amont : sinon le moteur garde un
+    // abonne fantome par rechargement de page.
+    let coupe = false;
+    res.on('close', () => {
+      coupe = true;
+      void lecteur.cancel().catch(() => undefined);
+    });
+    try {
+      for (;;) {
+        const { done, value } = await lecteur.read();
+        if (done || coupe) break;
+        if (!res.write(value)) {
+          // Contre-pression : on attend que la socket se vide plutot que de
+          // laisser le tampon grossir sans limite.
+          await new Promise<void>((r) => res.once('drain', () => r()));
+        }
+      }
+    } catch {
+      /* amont coupe : on ferme proprement */
+    }
+    res.end();
+    return;
+  }
+
+  // --- L ETAT VIVANT DU MOTEUR, en un coup, pour une page qui se charge.
+  if (chemin === '/v1/moteur') {
+    const e = await moteurJson('/etat');
+    if (e === null) {
+      repondre(res, 503, { erreur: 'moteur_injoignable' });
+      return;
+    }
+    repondre(res, 200, { horodatage: new Date().toISOString(), donnees: e });
+    return;
+  }
+
+  // --- LES REGLAGES. Le seul canal de la page vers le moteur, et c est voulu :
+  //     un fichier, ecrit atomiquement, relu par le moteur chaque seconde. Il
+  //     survit a un redemarrage, et « qui a arme, et quand » y est lisible.
+  if (chemin === '/v1/reglages') {
+    if (req.method === 'GET') {
+      const r = await lireReglages();
+      // On publie les BORNES avec leur raison : la page construit son
+      // formulaire depuis la verite du serveur au lieu de la dupliquer — deux
+      // copies de bornes divergent toujours.
+      repondre(res, 200, { donnees: { reglages: r.reglages, source: r.source, modifieA: r.modifieA, ennui: r.ennui, bornes: BORNES, defauts: DEFAUTS } });
+      return;
+    }
+    const corps = await corpsJson(req);
+    if (!corps.ok) {
+      repondre(res, 400, { erreur: 'corps_invalide', detail: corps.raison });
+      return;
+    }
+    const v = valider(corps.valeur);
+    if (!v.ok) {
+      // 🔴 On rend les refus EN TOUTES LETTRES, avec la raison de chaque
+      // borne. Un 400 muet fait tatonner la personne devant l ecran.
+      repondre(res, 400, { erreur: 'reglages_refuses', refus: v.refus });
+      return;
+    }
+    try {
+      const ecrit = await ecrireReglages(v.reglages);
+      L(`reglages ecrits par ${ip} — arme=${ecrit.arme} seuil=${ecrit.margeMiniCents}c decalage=${ecrit.decalageTicks} taille=${ecrit.taillePartsParJambe}`);
+      repondre(res, 200, { donnees: ecrit, note: 'le moteur les relit dans la seconde' });
+    } catch (e) {
+      repondre(res, 500, { erreur: 'ecriture_impossible', detail: e instanceof Error ? e.message : String(e) });
+    }
+    return;
+  }
+
+  // --- L INTERRUPTEUR. Un raccourci sur le seul champ `arme`, pour que la
+  //     page n ait pas a renvoyer tout l objet juste pour eteindre.
+  if (chemin === '/v1/armer') {
+    const corps = await corpsJson(req);
+    if (!corps.ok) {
+      repondre(res, 400, { erreur: 'corps_invalide', detail: corps.raison });
+      return;
+    }
+    const demande = (corps.valeur ?? {}) as Record<string, unknown>;
+    if (typeof demande['arme'] !== 'boolean') {
+      repondre(res, 400, { erreur: 'corps_invalide', detail: 'attendu { "arme": true } ou { "arme": false }' });
+      return;
+    }
+    const actuel = await lireReglages();
+    // 🔴 ARMER SUR DES REGLAGES QU ON N A PAS SU LIRE EST REFUSE. Sinon on
+    // armerait sur les defauts — une taille et un seuil que personne n a
+    // choisis. Desarmer, en revanche, est TOUJOURS permis : le bouton d arret
+    // ne doit jamais dependre de l etat d un fichier.
+    if (demande['arme'] === true && actuel.source !== 'fichier') {
+      repondre(res, 409, {
+        erreur: 'reglages_absents',
+        detail: `impossible d armer : les reglages n ont pas ete lus (${actuel.ennui ?? 'fichier absent'}). Les enregistrer d abord.`,
+      });
+      return;
+    }
+    try {
+      const ecrit = await ecrireReglages({ ...actuel.reglages, arme: demande['arme'] });
+      L(`🔴 ${ecrit.arme ? 'ARME' : 'DESARME'} par ${ip}`);
+      repondre(res, 200, { donnees: ecrit, note: ecrit.arme ? 'le moteur s arme dans la seconde' : 'le moteur retire toutes ses cotations' });
+    } catch (e) {
+      repondre(res, 500, { erreur: 'ecriture_impossible', detail: e instanceof Error ? e.message : String(e) });
+    }
+    return;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // A PARTIR D ICI : les routes du CACHE lent (solde, PnL de la place,
+  // portes). Elles coutent plusieurs secondes a recalculer, d ou le cache.
+  // ═══════════════════════════════════════════════════════════════════════
   if (!cache) {
     repondre(res, 503, { erreur: 'etat_pas_encore_releve', dernierEchec });
     return;

@@ -106,14 +106,38 @@ jobs:
       # collecteur sur EACCES. C est exactement ce qui est arrive au premier
       # deploiement, et le candidat ne l a pas vu parce qu il tournait SANS
       # volume. D ou la regle : les deux montent, et par la meme preparation.
+      # 🔴 `reglages` EST DANS LA LISTE, ET C EST LA PLUS SENSIBLE DES TROIS.
+      # C est le SEUL dossier dans lequel l API doit ECRIRE (elle y pose
+      # reglages.json sur POST /v1/reglages). Les autres, elle les lit. Un
+      # dossier hote en root:root ne tuerait donc pas le conteneur au
+      # demarrage — il laisserait l API vivre et rendre 500
+      # `ecriture_impossible` au moment ou quelqu un clique sur Enregistrer.
+      # C est le pire des deux : la panne n apparait qu a l usage.
       - name: preparer les dossiers de donnees
         run: |
           rm -rf /tmp/ciam-candidat-donnees
-          for d in "${{ env.CIBLE }}/donnees" "${{ env.CIBLE }}/web" /tmp/ciam-candidat-donnees; do
+          for d in "${{ env.CIBLE }}/donnees" "${{ env.CIBLE }}/web" "${{ env.CIBLE }}/reglages" /tmp/ciam-candidat-donnees; do
             mkdir -p "$d"
             chown -R 1000:1000 "$d"
           done
-          ls -ldn "${{ env.CIBLE }}/donnees" "${{ env.CIBLE }}/web" /tmp/ciam-candidat-donnees
+          ls -ldn "${{ env.CIBLE }}/donnees" "${{ env.CIBLE }}/web" "${{ env.CIBLE }}/reglages" /tmp/ciam-candidat-donnees
+          # ⚠️ On ne CREE PAS reglages.json. Son absence est l etat de depart, et
+          # elle laisse le moteur DESARME — c est voulu. En creer un ici, meme
+          # a `arme: false`, ferait croire a des reglages choisis par quelqu un.
+          if [ -f "${{ env.CIBLE }}/reglages/reglages.json" ]; then
+            echo "reglages existants : $(stat -c '%U:%G %a' "${{ env.CIBLE }}/reglages/reglages.json")"
+            # Un fichier ecrit par une version precedente doit rester LISIBLE et
+            # INSCRIPTIBLE par uid 1000, sinon l enregistrement suivant echoue.
+            chown 1000:1000 "${{ env.CIBLE }}/reglages/reglages.json"
+            # ⚠️ Nom de variable en ASCII pur : bash refuse un identifiant
+            # accentue, et le job casserait sur une erreur de syntaxe.
+            deja_arme=$(grep -o '"arme"[[:space:]]*:[[:space:]]*true' "${{ env.CIBLE }}/reglages/reglages.json" || true)
+            if [ -n "$deja_arme" ]; then
+              echo "::warning::le moteur va redemarrer ARME (reglages.json porte arme: true)"
+            fi
+          else
+            echo "aucun reglages.json : le moteur demarrera desarme."
+          fi
 
       # 🔴 LA PORTE. Le candidat tourne A COTE de la prod sur le 8092, avec un
       # volume monte dans un dossier jetable (jamais celui de la prod : deux
@@ -337,7 +361,15 @@ jobs:
           cd "${{ env.CIBLE }}"
           # --force-recreate : un `restart` garderait l environnement lu a la
           # creation du conteneur. C est le piege classique du §6 de BOLO.
-          IMAGE="${{ steps.img.outputs.ref }}" docker compose up -d --force-recreate collecteur api
+          # 🔴 `moteur` EST NOMME ICI, et l oublier a un symptome TROMPEUR.
+          # L API relaie /v1/flux vers http://moteur:8093 : sans ce service, la
+          # route EXISTE mais rend 503 `moteur_injoignable` — donc la page dit
+          # « l API joint le monde mais pas le moteur » au lieu de 404. Deux
+          # pannes differentes qui se ressemblent a l ecran.
+          #
+          # ⚠️ Les services sont NOMMES un par un, et sans --remove-orphans :
+          # c est ce qui laisse `tunnel` (ecarte) inerte au lieu de le demarrer.
+          IMAGE="${{ steps.img.outputs.ref }}" docker compose up -d --force-recreate collecteur api moteur
 
       - name: verifier la prod
         run: |
@@ -408,6 +440,95 @@ jobs:
             fi
           done
           echo "aucun secret dans /v1/etat"
+
+      # ═══════════════════════════════════════════════════════════════════════
+      # 🔴 LA PORTE QUI AURAIT ATTRAPE LE 404 DU 2 DECEMBRE 2026.
+      #
+      # Ce jour-la, le front neuf a ete televerse sur Hostinger AVANT que
+      # l image ne porte les routes du moteur : la page appelait `/v1/flux`,
+      # `/v1/reglages` et `/v1/armer`, et l API — restee sur l image
+      # precedente — rendait **404 route_inconnue**. Le symptome etait muet
+      # cote serveur : /v1/sante repondait 200, le collecteur allait bien,
+      # rien n etait rouge. Seule la page savait qu elle etait cassee.
+      #
+      # C est l INVERSE du piege deja connu (« le front Hostinger est en retard
+      # sur l API ») : ici le front etait EN AVANCE. Les deux se lisent
+      # pareil a l ecran, et aucun des deux ne se voit dans les journaux.
+      #
+      # D ou cette porte : on verifie que CHAQUE route que la page appelle
+      # existe VRAIMENT dans l image qu on vient de deployer.
+      - name: les routes que la page appelle existent-elles ?
+        run: |
+          jeton=$(grep -E '^API_JETON=' "${{ env.CIBLE }}/secrets.env" 2>/dev/null | cut -d= -f2-)
+          if [ -z "$jeton" ]; then
+            echo "::warning::API_JETON absent — impossible de distinguer 404 de 401, verification sautee"
+            exit 0
+          fi
+
+          # Le moteur d abord : s il est muet, /v1/flux rendra 503 et on saurait
+          # pourquoi. Il rend 503 tant qu aucune trame n est arrivee.
+          ok=0
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:8093/sante > /tmp/moteur.json 2>/dev/null; then ok=1; break; fi
+            sleep 3
+          done
+          echo "--- /sante du moteur ---"
+          cat /tmp/moteur.json 2>/dev/null || echo "(aucune reponse saine)"
+          if [ "$ok" != "1" ]; then
+            docker logs --tail 60 ciam-moteur || true
+            echo "::error::le moteur ne rend pas /sante en 200 — /v1/flux rendra 503 et la page restera vide"
+            exit 1
+          fi
+
+          # 🔴 ET IL DOIT DEMARRER DESARME. Un moteur qui se reveille arme
+          # apres un deploiement engagerait de l argent sans que personne
+          # n ait appuye sur quoi que ce soit.
+          if ! grep -q '"arme": false' /tmp/moteur.json; then
+            echo "::warning::le moteur ne demarre PAS desarme — reglages.json porte arme: true"
+          fi
+
+          # 🔴 Chaque route de `web/config.js`, une par une. Un 404 ici
+          # signifie « l image est en retard sur la page ».
+          echec=0
+          for r in v1/etat v1/moteur v1/reglages; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $jeton" "http://127.0.0.1:8090/$r")
+            echo "GET /$r -> $code"
+            if [ "$code" = "404" ]; then
+              echo "::error::/$r rend 404 : cette image ne porte pas la route que la page appelle"
+              echec=1
+            fi
+          done
+
+          # Le flux est un cas a part : il ne se termine jamais. On lui donne
+          # 4 secondes et on exige au moins UNE trame `event:`.
+          trames=$(curl -s --max-time 4 -N -H "Authorization: Bearer $jeton" \
+            http://127.0.0.1:8090/v1/flux 2>/dev/null | grep -c '^event:' || true)
+          echo "GET /v1/flux -> $trames trame(s) SSE en 4 s"
+          if [ "${trames:-0}" -lt 1 ]; then
+            # ⚠️ Zero trame se lit de DEUX facons : la route n existe pas (404),
+            # ou elle existe et le moteur ne pousse rien. On le distingue.
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 4 -H "Authorization: Bearer $jeton" http://127.0.0.1:8090/v1/flux)
+            echo "  code brut de /v1/flux -> $code"
+            docker logs --tail 40 ciam-moteur || true
+            echo "::error::/v1/flux ne pousse rien (code $code) — la page affichera un ecran vide"
+            echec=1
+          fi
+
+          # 🔴 Et l ecriture doit ETRE POSSIBLE. Le dossier reglages est le seul
+          # que l API doit pouvoir ecrire ; un bind mount en root:root la
+          # laisserait vivre et rendre 500 au premier clic sur Enregistrer.
+          # On ne POSTE pas de reglages ici (ce serait en choisir) : on verifie
+          # que la route repond autre chose qu un 404, et que le dossier
+          # appartient bien a uid 1000.
+          proprio=$(stat -c '%u' "${{ env.CIBLE }}/reglages")
+          echo "proprietaire de reglages/ -> uid $proprio (1000 attendu)"
+          if [ "$proprio" != "1000" ]; then
+            echo "::error::reglages/ appartient a uid $proprio : l API rendra 500 a l enregistrement"
+            echec=1
+          fi
+
+          [ "$echec" = "0" ] || exit 1
+          echo "toutes les routes de la page existent dans cette image."
 
       - name: BOLO est-il intact ?
         # Cette pile partage la machine avec la production de BOLO. On le

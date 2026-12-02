@@ -70,15 +70,27 @@ services:
       # fetch` — un message qui ne nomme pas sa cause. Mesure du 02/12/2026.
       API_ORIGINES: ${API_ORIGINES:-https://ciamcapital.org,https://www.ciamcapital.org}
       API_PLAFOND: ${API_PLAFOND:-120}
+      # Le moteur, par le reseau prive du projet. Il ne publie aucun port.
+      MOTEUR_URL: http://moteur:8093
+      CHEMIN_REGLAGES: /app/reglages/reglages.json
     volumes:
       # En LECTURE SEULE : l API n a aucune raison d ecrire dans les donnees.
       - ./donnees:/app/donnees:ro
+      # 🔴 ET VOILA POURQUOI IL FAUT UN SECOND VOLUME. L API doit ECRIRE les
+      # reglages (c est elle qui recoit le POST de la page), et `./donnees` est
+      # monte en lecture seule juste au-dessus. Ecrire les reglages dans
+      # `./donnees` aurait donc rendu EROFS a chaque enregistrement — et le
+      # remede « monter donnees en ecriture » aurait rendu a l API le droit
+      # d ecraser les fichiers du collecteur.
+      - ./reglages:/app/reglages
     ports:
       # Loopback uniquement. C est nginx qui l exposera au monde, en HTTPS,
       # quand le domaine existera.
       - "127.0.0.1:${PORT_API_HOTE:-8090}:8090"
     depends_on:
       collecteur:
+        condition: service_started
+      moteur:
         condition: service_started
     # 🔴 OBLIGATOIRE. Sans cette ligne le service herite du CMD de l image
     # (`node src/collecteur.ts`) et lance un SECOND collecteur au lieu de
@@ -93,6 +105,74 @@ services:
       timeout: 10s
       start_period: 45s
       retries: 3
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # LE MOTEUR. La seule piece du depot qui engage de l argent.
+  #
+  # 🔴 IL DEMARRE DESARME, toujours. `arme` vit dans `reglages.json`, ecrit par
+  #    l API depuis la page. Le fichier est le SEUL canal de la page vers le
+  #    moteur : il survit a un redemarrage, et « qui a arme, et quand » y est
+  #    lisible. Un fichier absent ou invalide laisse le moteur a blanc.
+  #
+  # 🔴 LE 8093 EST PUBLIE, MAIS EN LOOPBACK SEUL — comme le 8091 du collecteur.
+  #    Deux consommateurs : l API, par le reseau prive du projet (c est elle qui
+  #    relaie le flux au monde, derriere son jeton et derriere Cloudflare), et
+  #    la CI, qui interroge /sante depuis l HOTE pour verifier le deploiement.
+  #
+  #    ⚠️ Une premiere version ne publiait AUCUN port, « pour ne pas donner
+  #    l etat du bot a qui scanne le VPS ». Le raisonnement etait faux : un
+  #    port lie a 127.0.0.1 n est pas joignable depuis Internet, scanner ou
+  #    pas. Et il rendait la porte de la CI impossible a poser — elle aurait
+  #    eu besoin d un `docker exec`, donc d une epreuve qui ne passe pas par
+  #    le meme chemin que l API. Le moteur ne porte d ailleurs AUCUNE route
+  #    d ecriture : l interrupteur est sur l API, pas ici.
+  #
+  # ⚠️ `HOTE_MOTEUR=0.0.0.0` est OBLIGATOIRE ici. Par defaut le moteur ecoute
+  #    sur 127.0.0.1, ce qui est juste sur un poste mais signifie, dans un
+  #    conteneur, la boucle locale DE CE CONTENEUR : l API ne l atteindrait pas
+  #    et `/v1/flux` rendrait `moteur_injoignable`.
+  moteur:
+    image: ${IMAGE:-ghcr.io/babgtech/ciamcapital-collecteur:latest}
+    container_name: ciam-moteur
+    restart: unless-stopped
+    env_file:
+      # 🔴 La cle maitresse. En 0600, uid 1000, hors depot, hors image.
+      - path: ./secrets.env
+        required: false
+    environment:
+      PORT_MOTEUR: 8093
+      HOTE_MOTEUR: 0.0.0.0
+      CHEMIN_REGLAGES: /app/reglages/reglages.json
+      # Plafond DUR d ordres par minute, dans le passeur lui-meme. Une boucle
+      # qui s emballe peut poster a 35 ms l unite : ce chiffre est la seule
+      # chose entre un defaut de logique et le solde du compte.
+      PLAFOND_ORDRES_MIN: ${PLAFOND_ORDRES_MIN:-60}
+    volumes:
+      # En LECTURE SEULE : le moteur ne doit JAMAIS ecrire ses propres reglages.
+      # S il le pouvait, un defaut de logique pourrait s armer tout seul.
+      - ./reglages:/app/reglages:ro
+    ports:
+      # Loopback uniquement. Voir l en-tete de ce service.
+      - "127.0.0.1:${PORT_MOTEUR_HOTE:-8093}:8093"
+    command: ["node", "src/moteur.ts"]
+    healthcheck:
+      # 🔴 Meme porte que le collecteur : un moteur qui tourne sans recevoir une
+      # seule trame est MORT, pas sain. /sante rend 503 au-dela de 30 s de
+      # silence.
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8093/sante').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 60s
+      timeout: 10s
+      start_period: 45s
+      retries: 3
+    # ⚠️ Le moteur retire TOUTES ses cotations sur SIGTERM. Il faut donc lui
+    # laisser le temps de le faire : 10 s par defaut suffiraient a peine, et un
+    # SIGKILL laisserait des ordres vivants que plus personne ne suit.
+    stop_grace_period: 30s
     logging:
       driver: json-file
       options:

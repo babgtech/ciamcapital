@@ -640,6 +640,10 @@ const ORDRE = [
     'Ce que tu mets par cycle. 0 = on utilise la taille en parts ci-dessous. Quand il est posé, il GAGNE : le moteur calcule parts = montant ÷ prix, arrondi vers le bas. La place refuse sous 5 parts, soit 2,50 $ à p = 0,50.'],
   ['spreadCibleCents', 'Spread visé (cents) — aller-retour',
     'De combien on revend plus cher qu’on a acheté. Le gain brut par part vaut exactement ce nombre, et les frais sont NULS si les deux jambes sont maker. Mais le moteur REFUSE d’ouvrir si l’écart achat/vente du carnet est plus petit : la vente se poserait au-dessus du marché, là où personne ne vient.'],
+  ['requoterSiDeriveTicks', 'Re-coter si dérive de (ticks)',
+    '🔴 LE réglage qui décide si l’ordre travaille ou dort. 0 = on ne repose jamais : l’ordre est laissé sur place, le marché s’en éloigne, et plus rien ne se traite à notre prix — c’est ce que la mesure « file parcourue 0 % » disait. 1 = on suit le contact au cent. Re-coter coûte la place dans la file, mais à 600 parts de profondeur on ne la perd pas vraiment.'],
+  ['requoterMiniMs', 'Délai mini entre deux re-cotages (ms)',
+    'Garde-fou de cadence, pas de confort. Un re-cotage = une annulation + une pose. À 2 marchés et 2 000 ms, on atteint déjà le plafond dur de 60 ordres/minute du passeur : baisser ce délai ne rend pas le bot plus rapide, ça le fait buter sur son plafond.'],
   ['delaiCoupeMs', 'Coupe dure après achat (ms)',
     'Passé ce délai sans que la vente soit servie, la position est soldée EN CROISANT, rentable ou pas. C’est la seule chose qui empêche un aller-retour de devenir un pari porté jusqu’à la résolution — le marché bouge de 0,44 cent par seconde.'],
   ['margeMiniCents', 'Seuil de marge (cents) — ensembles',
@@ -963,7 +967,9 @@ function peindreTours(e) {
     prog.style.marginTop = 'var(--g-sm)';
     prog.append(
       elt('span', undefined, 'acheté ' + nb(t.achetees, 0) + '/' + nb(t.parts, 0)),
-      elt('span', undefined, 'revendu ' + nb(t.vendues, 0) + '/' + nb(t.parts, 0))
+      elt('span', undefined, 'revendu ' + nb(t.vendues, 0) + '/' + nb(t.parts, 0)),
+      // Le nombre de re-cotages dit si l’ordre SUIT le marché ou s’il dort.
+      elt('span', 'champ__aide', Number(t.requotes) > 0 ? t.requotes + ' re-cotage(s)' : 'posé une fois')
     );
     c.append(prog);
 

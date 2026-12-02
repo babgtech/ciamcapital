@@ -97,7 +97,25 @@ auquel la jambe opposée se laisse prendre **maintenant** :
 2 cents donc compléter paie » est faux si le carnet a bougé entre-temps. La formule vit dans
 `src/reglages.ts`, avec les réglages, parce qu'elle décide d'engager de l'argent.
 
-## 🔴 LA MESURE QUI CONTREDIT LA STRATÉGIE (2 décembre 2026)
+## ⚠️ LE VERDICT CI-DESSOUS A ÉTÉ MESURÉ SUR UN BOT QUI NE RE-COTAIT PAS
+
+**À relire avec ça en tête.** Les deux tirs du simulateur posaient l'ordre **une seule fois** et
+attendaient l'échéance. Or c'était précisément le défaut : un ordre posé une fois est **laissé sur
+place**, le marché s'en éloigne de 26,5 cents la minute, et plus rien ne se traite à son prix.
+« File parcourue 0 % » ne disait pas « la file ne bouge pas » — ça disait **« nous ne sommes plus
+au marché »**.
+
+Le re-cotage existe depuis la brique 021 (`requoterSiDeriveTicks`). Mesuré en marche le
+2 décembre : l'ordre a suivi le contact de `0,49` à `0,50`, et la profondeur devant nous est
+passée de **959 → 238 → 10 parts**, l'intervalle affichant `0 à 10`. **Le verdict doit donc être
+re-mesuré avec le re-cotage actif**, et le plus simple est de laisser le moteur **à blanc** sur le
+VPS pendant une heure : il décide, suit la file et journalise tout sans engager un dollar.
+
+⚠️ Nuance qui reste : ces 10 parts ont disparu par **annulation**, pas par échange — la borne
+pessimiste n'a pas bougé. Être en tête d'une file où rien ne se traite ne sert à rien. C'est ce
+que le tir d'une heure doit trancher.
+
+## 🔴 LA MESURE QUI CONTREDIT LA STRATÉGIE (2 décembre 2026) — sans re-cotage
 
 L'inconnue qui restait — « sera-t-on servi des deux côtés ? » — est **mesurée**, par
 `src/simuler-file.ts`, qui pose des paires **hypothétiques** et suit leur place dans la file

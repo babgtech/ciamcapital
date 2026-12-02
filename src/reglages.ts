@@ -68,6 +68,32 @@ export type Reglages = {
    */
   spreadCibleCents: number;
   /**
+   * 🔴 LE RE-COTAGE : de combien de ticks notre prix peut DERIVER du contact
+   * avant qu on annule et qu on repose au bon prix. `0` = jamais (le defaut
+   * historique, et c est ce qui faisait echouer le bot).
+   *
+   * Pourquoi c est la piece qui manquait. Mesure du 02/12/2026 : « file
+   * parcourue 0 % » sur 5 marches complets — pas UN echange a notre prix. Un
+   * ordre pose une fois est LAISSE SUR PLACE des que le marche bouge, et le
+   * sous-jacent bouge de 26,5 cents la minute. Il ne perd pas la file : il
+   * sort du marche, et plus rien ne se traite a son prix.
+   *
+   * ⚠️ Mais re-coter COUTE la place dans la file : on repart au fond du niveau
+   * neuf. Ca ne vaut donc le coup que si l on etait de toute facon loin d etre
+   * servi — ce qui est precisement le cas a 600 parts de profondeur.
+   */
+  requoterSiDeriveTicks: number;
+  /**
+   * Delai minimal entre deux re-cotages du MEME ordre, en millisecondes.
+   *
+   * 🔴 C est un garde-fou de CADENCE, pas de confort. Un re-cotage = une
+   * annulation + une pose. A 2 marches suivis et 2 000 ms de delai, ca fait
+   * deja 60 ordres par minute — exactement le plafond dur du passeur. Baisser
+   * ce delai ne rend pas le bot plus rapide : ca le fait buter sur son plafond
+   * et manquer les vraies occasions.
+   */
+  requoterMiniMs: number;
+  /**
    * 🔴 LA COUPE DURE, en millisecondes apres le remplissage de l achat. Au-dela,
    * la position est soldee EN CROISANT (frais takers), rentable ou pas. C est
    * la seule chose qui empeche un aller-retour de devenir un pari directionnel
@@ -134,6 +160,11 @@ export const DEFAUTS: Reglages = {
   mode: 'ENSEMBLES',
   montantUsdc: 0,
   spreadCibleCents: 2,
+  // 🔴 1 tick de derive : on repose des que le contact a bouge d un cent.
+  // C est le reglage qui fait la difference entre un ordre qui travaille et
+  // un ordre abandonne — voir le commentaire du champ.
+  requoterSiDeriveTicks: 1,
+  requoterMiniMs: 3_000,
   delaiCoupeMs: 10_000,
   margeMiniCents: 2,
   decalageTicks: 0,
@@ -162,6 +193,8 @@ type Borne = {
  */
 export const BORNES: Record<string, Borne> = {
   montantUsdc: { min: 0, max: 1_000, entier: false, pourquoi: '0 = on utilise la taille en parts ; sinon le moteur calcule parts = montant / prix, et la place refuse sous 5 parts (2,50 $ a p = 0,50)' },
+  requoterSiDeriveTicks: { min: 0, max: 5, entier: true, pourquoi: '0 = on ne repose jamais (l ordre est laisse sur place et ne se traite plus) ; 1 = on suit le contact au cent' },
+  requoterMiniMs: { min: 500, max: 60_000, entier: true, pourquoi: 'un re-cotage = une annulation + une pose ; a 2 marches et 2 000 ms on atteint deja le plafond de 60 ordres/min du passeur' },
   spreadCibleCents: { min: 1, max: 50, entier: true, pourquoi: 'de combien on revend plus cher, en cents entiers (le tick vaut 0,01) ; au-dela de l ecart du carnet on se pose la ou personne ne vient' },
   delaiCoupeMs: { min: 500, max: 120_000, entier: true, pourquoi: 'la coupe doit arriver AVANT que le marche ait bouge : 26,5 cents la minute mesure, soit 0,44 cent par seconde' },
   margeMiniCents: { min: 1, max: 50, entier: true, pourquoi: 'la marge est un nombre entier de cents (tick = 0,01) ; sous 1 cent il n y a rien a prendre' },

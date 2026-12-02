@@ -517,6 +517,9 @@ type Tour = {
   tVentePosee: number | null;
   tFin: number | null;
   latence: { achatMs: number | null; signatureVenteMs: number | null; venteMs: number | null };
+  /** Combien de fois cet ordre a ete annule puis repose au contact. */
+  requotes: number;
+  tDernierRequote: number;
 };
 
 const tours = new Map<string, Tour>();
@@ -663,6 +666,8 @@ async function tenterTour(m: Marche): Promise<void> {
     tVentePosee: null,
     tFin: null,
     latence: { achatMs, signatureVenteMs: null, venteMs: null },
+    requotes: 0,
+    tDernierRequote: Date.now(),
   };
   tours.set(m.slug, leTour);
   if (!aBlanc) bilan.partsEnVol += parts;
@@ -747,9 +752,101 @@ async function surRemplissageAchat(t: Tour, servies: number): Promise<void> {
 }
 
 /** Fait avancer les allers-retours : boucle fermee, coupe, echeance. */
+/**
+ * 🔴 LE RE-COTAGE. La piece qui manquait, et la mesure le disait :
+ * « file parcourue 0 % » sur 5 marches complets — pas UN echange a notre prix.
+ *
+ * Un ordre pose une fois est LAISSE SUR PLACE. Le sous-jacent bouge de
+ * 26,5 cents la minute : en quelques secondes notre prix n est plus le contact,
+ * et plus rien ne se traite dessus. Ce n est pas qu on perd la file — c est
+ * qu on sort du marche.
+ *
+ * On ne re-cote QUE si rien n a ete servi. Des qu une part est achetee, la
+ * question n est plus d entrer mais de sortir, et deplacer l achat n y change
+ * rien.
+ *
+ * ⚠️ Re-coter COUTE la place dans la file : on repart au fond du niveau neuf.
+ * C est acceptable ici precisement parce qu on etait de toute facon loin d etre
+ * servi (600 a 900 parts de profondeur mesurees).
+ */
+async function recoterSiBesoin(x: Tour): Promise<boolean> {
+  if (reglages.requoterSiDeriveTicks <= 0) return false;
+  if (x.achetees > 0) return false;
+  if (Date.now() - x.tDernierRequote < reglages.requoterMiniMs) return false;
+
+  const carnet = carnets.connu(x.jeton);
+  if (!carnet || !carnet.exploitable()) return false;
+  const bid = carnet.meilleurAchat();
+  const ask = carnet.meilleureVente();
+  if (bid === null || ask === null) return false;
+
+  const cible = bid - reglages.decalageTicks;
+  const derive = Math.abs(cible - x.centsAchat);
+  if (derive < reglages.requoterSiDeriveTicks) return false;
+
+  // Le prix neuf doit tenir dans l ecart, exactement comme a l ouverture :
+  // sinon on remplacerait un ordre hors marche par un autre ordre hors marche.
+  const venteCible = cible + reglages.spreadCibleCents;
+  if (cible < 1 || venteCible > 99 || cible >= ask || venteCible > ask) return false;
+
+  const avant = x.centsAchat;
+  if (passeur) {
+    const r = await passeur.retirer(x.jeton);
+    if (r.ennui) {
+      emettre('ENNUI', `re-cotage impossible, l annulation a echoue : ${r.ennui}`, { slug: x.slug });
+      return false;
+    }
+  }
+
+  x.centsAchat = cible;
+  x.centsVente = venteCible;
+  x.requotes += 1;
+  x.tDernierRequote = Date.now();
+  // 🔴 La vente pre-signee portait l ANCIEN prix : elle est perimee. La garder
+  // ferait sortir au mauvais niveau — c est le genre d erreur qui ne se voit
+  // qu une fois l argent parti.
+  x.venteSignee = null;
+  // Et la place en file se remesure au niveau neuf.
+  x.fileAchat.fermer();
+  x.fileAchat = new PlaceEnFile(carnet, true, cible, x.parts);
+
+  let poseMs: number | null = null;
+  if (passeur) {
+    const signe = await passeur.preSigner(x.jeton, cible, x.parts, false);
+    if (signe.ordre === null) {
+      emettre('ENNUI', `re-cotage : signature de l achat en echec (${signe.ennui})`, { slug: x.slug });
+      return false;
+    }
+    const pose = await passeur.posterSigne(signe.ordre, { jeton: x.jeton, cents: cible, parts: x.parts }, 'ACHAT maker (re-cote)');
+    poseMs = pose.dureeMs;
+    x.latence.achatMs = pose.dureeMs;
+    if (!pose.ok) {
+      emettre('ACHAT', `re-cotage REFUSE : ${pose.refus ?? pose.statut ?? '?'}`, { slug: x.slug, refus: pose.refus });
+      return false;
+    }
+    const sv = await passeur.preSigner(x.jeton, venteCible, x.parts, true);
+    x.latence.signatureVenteMs = sv.dureeMs;
+    if (sv.ordre !== null) x.venteSignee = sv.ordre;
+  }
+
+  emettre('ACHAT', `RE-COTE ${enPrix(avant)} -> ${enPrix(cible)} sur ${x.slug.replace('btc-updown-5m-', '')} ${x.cote} (derive ${derive} tick(s), ${x.requotes}e fois)${poseMs === null ? '' : ` en ${poseMs.toFixed(0)} ms`} — devant nous ${x.fileAchat.devantAuDepart} parts`, {
+    slug: x.slug,
+    de: enPrix(avant),
+    vers: enPrix(cible),
+    deriveTicks: derive,
+    requotes: x.requotes,
+    devantNous: x.fileAchat.devantAuDepart,
+    poseMs: poseMs === null ? null : Math.round(poseMs),
+  });
+  return true;
+}
+
 async function avancerTours(): Promise<void> {
   const t = maintenantPlace();
   for (const x of [...tours.values()]) {
+    // Le re-cotage d abord : il ne concerne que les ordres dont rien n a ete
+    // servi, et il doit arriver AVANT qu on juge de l echeance.
+    await recoterSiBesoin(x);
     // A blanc, on simule le remplissage par l estimation de file : c est tout
     // l interet du mode, voir le cycle se derouler sans engager un dollar.
     if (x.aBlanc) {
@@ -1228,6 +1325,7 @@ function etatComplet(): Record<string, unknown> {
       achetees: x.achetees,
       vendues: x.vendues,
       ventePreSignee: x.venteSignee !== null,
+      requotes: x.requotes,
       gainSiBoucle: Number((gainAllerRetourMaker(x.centsVente - x.centsAchat) * x.parts).toFixed(4)),
       resteS: x.fin - maintenantPlace(),
       depuisMs: Date.now() - x.tDecision,

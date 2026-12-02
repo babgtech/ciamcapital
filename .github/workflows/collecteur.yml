@@ -237,6 +237,15 @@ jobs:
               exit 1
             fi
           fi
+          # 🔴 ET LE no-cache DE LA PAGE, qui se verifie SANS identifiants :
+          # `always` pose l en-tete meme sur le 401. Sans lui, Chrome garde la
+          # page et un correctif deploye reste INVISIBLE dans le navigateur —
+          # vecu le 02/12/2026, une demi-heure a chercher au mauvais endroit.
+          if ! curl -s -D - -o /dev/null http://127.0.0.1:8088/ | grep -qi '^cache-control:.*no-cache'; then
+            echo "::error::la page du 8088 ne porte pas Cache-Control: no-cache — un correctif deploye resterait invisible dans le navigateur"
+            exit 1
+          fi
+          echo "page du 8088 : Cache-Control no-cache present"
           echo "vhost pose et nginx recharge"
 
       # 🔴 LE VHOST DE L API EST CONDITIONNE AU CERTIFICAT, et ce n est pas de

@@ -177,6 +177,14 @@ chmod 640 /etc/nginx/ciam-jeton.conf && nginx -t && nginx -s reload
 l'inverse du `htpasswd`, ouvert à chaque requête. Et un `$` dans le jeton ferait lire une
 **variable** à nginx : `nginx -t` échouerait sur « unknown variable ».
 
+🔴 **Et la page se servait en cache, ce qui a masqué les deux corrections ci-dessus.** Le vhost
+du 8088 ne posait **aucun** en-tête de cache sur le HTML — alors que le `.htaccess` du dist
+Hostinger, lui, en pose un — donc Chrome gardait l'ancienne page, et l'ancien défaut avec : un
+correctif déployé semblait « ne rien changer ». Le `location /` porte maintenant
+`Cache-Control: no-cache, must-revalidate`, et la CI le vérifie **sans identifiants** (`always`
+pose l'en-tête même sur le 401). ⚠️ Les quatre en-têtes de sécurité y sont **répétés** : dès
+qu'une `location` porte un `add_header`, elle n'hérite plus d'aucun de ceux du bloc `server`.
+
 ⚠️ En HTTP le mot de passe voyage en clair, et il n'y a **aucun pare-feu** sur cette machine.
 C'est provisoire, et la suite n'est **plus** « basculer en 443 avec Let's Encrypt » : voir les
 deux sections ci-dessous.

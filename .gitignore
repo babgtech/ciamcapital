@@ -20,3 +20,8 @@ web/etat.json.tmp
 
 # Le dist est GENERE par outils/construire-dist.mjs : jamais versionne.
 dist/
+
+# 🔴 Les reglages du moteur : ils portent l etat d ARMEMENT. Un fichier a
+# `arme: true` commite ferait demarrer le moteur ARME au deploiement suivant,
+# sur une machine ou personne n a appuye sur rien. Ils vivent sur la machine.
+reglages/

@@ -12,11 +12,30 @@
 // d attaque de plus sur la machine qui porte la cle.
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { readFile } from 'node:fs/promises';
 import { timingSafeEqual, randomUUID } from 'node:crypto';
 import { construire } from './etat.ts';
 import { lire as lireReglages, ecrire as ecrireReglages, valider, BORNES, DEFAUTS } from './reglages.ts';
 
 const PORT = Number(process.env.PORT_API ?? 8090);
+/**
+ * 🔴 L INTERFACE D ECOUTE. Defaut `0.0.0.0` parce qu en conteneur c est
+ * necessaire (compose publie le port en loopback cote hote, voir le
+ * docker-compose). En LOCAL on pose `HOTE_API=127.0.0.1`, sinon le tableau de
+ * bord — solde, positions, interrupteur — serait servi a tout le reseau local.
+ */
+const HOTE_API = process.env.HOTE_API ?? '0.0.0.0';
+/**
+ * 🔴 MODE LOCAL : l API sert AUSSI la page, pour qu un poste n ait besoin ni de
+ * nginx ni d Hostinger. Deux conditions, et les deux sont exigees :
+ *   - `SERVIR_WEB=1` demande explicitement ;
+ *   - l ecoute est sur la BOUCLE LOCALE.
+ * La seconde n est pas une precaution de confort : servir ce tableau de bord
+ * sur une interface publique le donnerait a qui scanne le reseau, sans
+ * nginx devant pour en limiter l acces.
+ */
+const SERVIR_WEB = process.env.SERVIR_WEB === '1' && (HOTE_API === '127.0.0.1' || HOTE_API === 'localhost');
+const DOSSIER_WEB = new URL('../web/', import.meta.url);
 /** Le moteur, en loopback. C est lui qui porte le flux live et l etat vivant. */
 const MOTEUR = process.env.MOTEUR_URL ?? 'http://moteur:8093';
 /**
@@ -215,6 +234,66 @@ async function router(req: IncomingMessage, res: ServerResponse): Promise<void> 
   if (tropDeRequetes(ip)) {
     res.setHeader('retry-after', '60');
     repondre(res, 429, { erreur: 'trop_de_requetes', plafondParMinute: PLAFOND_PAR_MIN });
+    return;
+  }
+
+  // ═══════════════════════════════════════════════════════════════════════
+  // MODE LOCAL : on sert la page. Uniquement si `SERVIR_WEB` ET boucle locale.
+  //
+  // 🔴 Avant le controle du jeton, et c est voulu : une page qu il faut
+  // authentifier pour la TELECHARGER ne peut pas afficher son propre
+  // formulaire de jeton. Ce qu on sert ici ne contient AUCUN secret — c est
+  // l `index.html` du depot et une configuration generee sans jeton dedans.
+  if (SERVIR_WEB && req.method === 'GET' && (chemin === '/' || chemin === '/index.html')) {
+    try {
+      const page = await readFile(new URL('index.html', DOSSIER_WEB), 'utf8');
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-cache, must-revalidate',
+        'x-robots-tag': 'noindex, nofollow, noarchive',
+        'x-content-type-options': 'nosniff',
+        'referrer-policy': 'no-referrer',
+      }).end(page);
+    } catch (e) {
+      repondre(res, 500, { erreur: 'page_illisible', detail: e instanceof Error ? e.message : String(e) });
+    }
+    return;
+  }
+
+  // 🔴 La configuration est GENEREE, pas lue dans `web/config.js`. Celui du
+  // depot decrit les relais NGINX du VPS (`flux`, `reglages`…) ; en local on
+  // parle a l API directement, donc avec le prefixe `v1/`. Servir le fichier
+  // du depot ferait appeler des chemins qui n existent pas ici, et la page ne
+  // dirait que « flux injoignable ». Generer evite d avoir une TROISIEME copie
+  // de ces chemins qui derive.
+  if (SERVIR_WEB && req.method === 'GET' && chemin === '/config.js') {
+    const config = `// Genere par src/api.ts en MODE LOCAL. Ne pas editer.
+`
+      + `// Aucun secret ici : le jeton est saisi dans la page et garde dans ce navigateur.
+`
+      + `window.CIAM = {
+`
+      + `  api: '',
+`
+      + `  chemin: 'v1/etat',
+`
+      + `  cheminFlux: 'v1/flux',
+`
+      + `  cheminReglages: 'v1/reglages',
+`
+      + `  cheminArmer: 'v1/armer',
+`
+      + `  jetonRequis: true,
+`
+      + `  ou: 'local',
+`
+      + `};
+`;
+    res.writeHead(200, {
+      'content-type': 'application/javascript; charset=utf-8',
+      'cache-control': 'no-cache, must-revalidate',
+      'x-content-type-options': 'nosniff',
+    }).end(config);
     return;
   }
 
@@ -441,10 +520,19 @@ const serveur = createServer((req, res) => {
   });
 });
 
-serveur.listen(PORT, () => {
+serveur.listen(PORT, HOTE_API, () => {
   L(`API sur le ${PORT}`);
   L(`origines autorisees : ${ORIGINES.join(', ') || '(aucune)'}`);
   L(`plafond : ${PLAFOND_PAR_MIN} requetes/min/IP`);
+  if (SERVIR_WEB) {
+    L(`MODE LOCAL — ouvre http://127.0.0.1:${PORT}/ dans ton navigateur.`);
+    L(`La page demandera un jeton : c est la valeur de API_JETON de ton .env.`);
+  } else if (process.env.SERVIR_WEB === '1') {
+    // 🔴 Demande refusee, et on le DIT : sinon il ouvrirait l URL et verrait
+    // un 404 sans comprendre que c est la liaison reseau qui l interdit.
+    L(`⚠️ SERVIR_WEB=1 IGNORE : l ecoute est sur ${HOTE_API}, pas sur la boucle locale.`);
+    L(`   Poser HOTE_API=127.0.0.1 pour servir la page.`);
+  }
 });
 
 await rafraichir();

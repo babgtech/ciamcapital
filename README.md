@@ -249,14 +249,36 @@ Origin à Let's Encrypt, et le détail du vhost, sont dans l'en-tête de
    `cf-ray` présent, **401 sans jeton**, et `Access-Control-Allow-Origin` **pas en double**.
    Ligne de base du 2 décembre 2026 : **3 échecs** (526, et aucun en-tête CORS).
 4. **Puis le front** : `node outils/construire-dist.mjs https://api.ciamcapital.org`, et
-   téléverser `dist/` dans `public_html/prediction/polymarket/`. Mesuré le 2 décembre :
-   `https://ciamcapital.org/prediction/polymarket/` rend **404** — rien n'est encore en place.
+   téléverser `dist/` dans `public_html/predictions/polymarket/`.
+   🔴 **`predictions` AU PLURIEL** — ce README a dit `prediction` au singulier jusqu'au
+   2 décembre 2026, et ça a fait chercher la page sur **cinq chemins en 404** alors qu'elle
+   était déjà en ligne. Le chemin n'est nulle part dans le code — d'où le fait qu'il ait pu
+   rester faux sans rien casser.
+
+   🟢 Mesuré le 2 décembre 2026 : `https://ciamcapital.org/predictions/polymarket/` rend
+   **200** (21 437 o, l'`index.html` exact), `config.js` **389 o**, les quatre en-têtes de
+   sécurité **et** `Cache-Control: no-cache` sont servis — donc le `.htaccess` **caché** est
+   bien passé — et `.htaccess` lui-même rend **403**. CORS vérifié depuis cette origine :
+   `Access-Control-Allow-Origin: https://ciamcapital.org`, preflight **204**, `authorization`
+   autorisé, **un seul** en-tête.
 
 ⚠️ `API_JETON` **vide, ou de moins de 24 caractères** ⇒ `src/api.ts` **REFUSE DE DÉMARRER**
 (`process.exit(1)`) : il ne sert pas « tout en 401 », il ne sert rien du tout. Le jeton vit dans
 `secrets.env` sur le VPS, et la CI le signale en `::warning::` s'il manque. Aucune coordonnée du
 jeton n'est injectée par ce vhost : la personne devant l'écran apporte le sien
 (`jetonRequis: true` dans son `config.js`).
+
+**Où le lire**, puisqu'il n'est ni au dépôt ni dans le `.env` de poste (vérifié : aucune ligne
+`API_JETON` côté Windows) — sur le VPS, l'un ou l'autre, c'est la **même** valeur depuis 012 :
+
+```sh
+grep '^API_JETON=' /var/www/ciamcapital/secrets.env | cut -d= -f2-
+sed -n 's/.*Bearer \(.*\)";/\1/p' /etc/nginx/ciam-jeton.conf
+```
+
+Collé dans le formulaire, il est gardé dans `localStorage['ciam.jeton']` de **ce** navigateur
+et repart en `Authorization: Bearer`. Il n'est jamais dans le site, et « Oublier le jeton de ce
+navigateur » l'efface.
 
 ## Écarté : le tunnel Cloudflare, et Access à la place du mot de passe
 
@@ -332,9 +354,9 @@ lancer **avant** d'avoir posé `TUNNEL_TOKEN` le ferait redémarrer en boucle.
 - [ ] Règle de sortie de jambe seule, avec échéance dure avant l'expiration.
 - [ ] **Poser le vhost de l'API** : certificat Origin en place, puis `git push origin master`,
       puis `node sondes/sonde-api-publique.mjs` vert sur ses quatre points.
-- [ ] **Front de surveillance (Hostinger)** : `node outils/construire-dist.mjs
-      https://api.ciamcapital.org`, puis téléverser `dist/` dans
-      `public_html/prediction/polymarket/` — aujourd'hui **404**.
+- [x] **Front de surveillance (Hostinger)** : **en ligne** le 2 décembre 2026 sous
+      `public_html/predictions/polymarket/` (**pluriel**), `.htaccess` compris. Le jeton se
+      saisit dans la page — voir « Où le lire » plus haut.
 - [ ] **Le 8088 reste en clair derrière `auth_basic`**, le tunnel étant écarté. Dette connue :
       aucun pare-feu sur la machine, donc le port est public. À reprendre si la page privée
       doit sortir du poste de Raoul.

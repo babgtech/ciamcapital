@@ -1,5 +1,11 @@
 // Construit le dist/ destine a Hostinger, a servir sous
-// https://ciamcapital.org/prediction/polymarket/
+// https://ciamcapital.org/predictions/polymarket/
+//
+// 🔴 `predictions` AU PLURIEL. Le README a dit `prediction` au singulier
+// jusqu au 02/12/2026 : la page a ete cherchee sur cinq chemins en 404 alors
+// qu elle etait EN LIGNE. Le chemin ne sert a rien dans le build (il n est
+// qu un commentaire et une ligne de sortie) — c est justement pour ca qu il
+// pouvait rester faux sans que rien ne casse.
 //
 //   node outils/construire-dist.mjs https://api.ciamcapital.org
 //
@@ -35,7 +41,7 @@ await writeFile(`${DIST}index.html`, page, 'utf8');
 
 // 2. La configuration — la seule chose qui differe entre les deux hebergements.
 const config = `// Genere par outils/construire-dist.mjs. Ne pas editer a la main.
-// Destination : https://ciamcapital.org/prediction/polymarket/
+// Destination : https://ciamcapital.org/predictions/polymarket/
 //
 // 🔴 AUCUN SECRET ICI. Le jeton est saisi par la personne devant l ecran et
 // garde dans son navigateur ; il n est pas dans le site.
@@ -123,7 +129,7 @@ for (const nom of await readdir(DIST)) {
   L(`  ${nom.padEnd(14)} ${String(t.length).padStart(6)} octets`);
 }
 L(`\n  API visee   : ${api}`);
-L(`  destination : ciamcapital.org/prediction/polymarket/`);
+L(`  destination : ciamcapital.org/predictions/polymarket/`);
 L('\n🟢 Aucun secret dans le build (4 motifs + les valeurs du .env local).');
 L('⚠️  Televerser AUSSI le .htaccess : il est cache, et son absence ne casse');
 L('    rien de visible — elle laisse le dossier listable et la page en cache.');

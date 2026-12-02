@@ -37,9 +37,17 @@ export const CHEMIN_REGLAGES = process.env.CHEMIN_REGLAGES ?? '/app/reglages/reg
  *                  marche qui bouge de 26,5 cents la minute. C est du market
  *                  making classique, avec son risque de stock. La seule chose
  *                  qui borne la perte est `delaiCoupeMs`.
+ *
+ * `SEUIL_TENDANCE` — le meme aller-retour, mais l entree n est plus declenchee
+ *                  par l ecart du carnet : elle attend que le PRIX TAKER (le
+ *                  meilleur ask) atteigne `prixSeuilCents` dans la direction de
+ *                  la tendance. On achete alors en maker UN TICK SOUS LE PRIX
+ *                  TAKER — `best_ask − 1`, pas « au meilleur achat » — et on
+ *                  revend a `prix_entree + spread`. Meme risque de stock que
+ *                  l aller-retour, meme coupe dure.
  */
-export type Mode = 'ENSEMBLES' | 'ALLER_RETOUR';
-export const MODES: readonly Mode[] = ['ENSEMBLES', 'ALLER_RETOUR'];
+export type Mode = 'ENSEMBLES' | 'ALLER_RETOUR' | 'SEUIL_TENDANCE';
+export const MODES: readonly Mode[] = ['ENSEMBLES', 'ALLER_RETOUR', 'SEUIL_TENDANCE'];
 
 export type Reglages = {
   /** Voir `Mode`. Les deux strategies n ont pas le meme risque. */
@@ -155,6 +163,66 @@ export type Reglages = {
   echeanceSortieS: number;
   /** Exposition simultanee maximale, en parts, toutes jambes et marches confondus. */
   plafondPartsEnVol: number;
+  /**
+   * 🔴 L EXPOSITION MAXIMALE EN DOLLARS, tous marches et toutes jambes
+   * confondus. Le plafond qui manquait, et son absence a coute de l argent :
+   * `plafondPartsEnVol` est en PARTS, et 100 parts a p = 0,50 valent 50 $. Avec
+   * « 5 $ par cycle » au panel, le moteur pouvait donc engager 50 $ sans
+   * franchir aucune porte. Tir du 02/12/2026 : ~20 $ engages pour 5 $ demandes.
+   *
+   * On y compte l argent ENGAGE : les ordres d achat VIVANTS — servis a tout
+   * instant — ET les parts detenues non soldees.
+   */
+  expositionMaxUsdc: number;
+  /**
+   * 🔴 COMBIEN DE CYCLES VIVANTS AU PLUS, tous marches confondus. 1 = le bot se
+   * concentre sur UN marche jusqu a la fin du cycle. Rien ne bornait ca : la
+   * boucle de decision ouvrait un cycle PAR MARCHE SUIVI, chacun au montant
+   * plein — c est le bug des 4 positions.
+   */
+  cyclesMax: number;
+  /**
+   * Nombre maximal de re-cotages de l ENTREE par cycle. Au-dela, on laisse
+   * l ordre ou il est : poursuivre un contact qui fuit coute un aller-retour
+   * par cent, et la place nous etrangle avant que ca paie.
+   */
+  recotationsMax: number;
+  /** Pause sur CE marche apres un cycle perdant, en secondes, avant un nouvel essai. */
+  decalagePauseS: number;
+  /**
+   * 🔴 LE SEUIL DU MODE `SEUIL_TENDANCE`, en cents, ET C EST UN PRIX TAKER.
+   *
+   * C est le MEILLEUR ASK : le prix que paierait quelqu un qui achete tout de
+   * suite, celui qu on lit sur la page de Polymarket. Notre entree, elle, est
+   * maker un tick EN DESSOUS. Seuil a 60 ⇒ quand le prix taker touche 0,60, on
+   * pose un achat limite a 0,59 et on revend a 0,60 (spread 1).
+   *
+   * ⚠️ Ce n est donc PAS « le prix descend a 0,59 ». Confondre les deux fait
+   * attendre un seuil qui n arrive jamais, ou entrer un cent trop haut.
+   */
+  prixSeuilCents: number;
+  /**
+   * Le prix TAKER au-dela duquel on ne poursuit plus l entree en la re-cotant.
+   * Poursuivre un marche qui s envole, c est acheter de plus en plus cher un
+   * aller-retour dont le gain reste `spreadCibleCents`.
+   */
+  prixMaxPoursuiteCents: number;
+  /** Combien des derniers echanges servent a juger de la tendance. */
+  fenetreTendance: number;
+  /**
+   * Part des echanges agressifs qu il faut dans un sens pour parler de
+   * tendance, en %.
+   *
+   * 🔴 Pourquoi ce reglage existe : le flux est DESEQUILIBRE. Mesure du
+   * 02/12/2026 sur 472 echanges reels : 388 achats agressifs contre 84 ventes,
+   * soit 82 % d achats en marche ordinaire. Un seuil a « plus de 50 % » serait
+   * donc atteint presque tout le temps et ne dirait rien du tout.
+   */
+  tendanceMiniPct: number;
+  /** Perte realisee par marche, en USDC, au-dela de laquelle ce marche est abandonne. */
+  plafondPerteMarcheUsdc: number;
+  /** Cycles perdants sur un meme marche au-dela desquels on l abandonne. */
+  cyclesPerdantsMaxMarche: number;
   /** Coupe-circuit : perte realisee du jour, en USDC, au-dela de laquelle on desarme. */
   plafondPerteJourUsdc: number;
   /**
@@ -191,6 +259,21 @@ export const DEFAUTS: Reglages = {
   margeCompletionCents: 0.5,
   echeanceSortieS: 45,
   plafondPartsEnVol: 100,
+  // 🔴 LES DEFAUTS DE RISQUE SONT ETROITS, et c est voulu : ils servent aussi
+  // de repli quand le fichier est illisible. Un repli « raisonnable » large
+  // est exactement ce qui laisse partir 20 $ pour 5 $ demandes.
+  expositionMaxUsdc: 5,
+  cyclesMax: 1,
+  recotationsMax: 20,
+  decalagePauseS: 10,
+  prixSeuilCents: 60,
+  prixMaxPoursuiteCents: 70,
+  fenetreTendance: 20,
+  // 85 % : au-dessus des 82 % d achats mesures en marche ordinaire. Voir le
+  // champ `tendanceMiniPct`.
+  tendanceMiniPct: 85,
+  plafondPerteMarcheUsdc: 2,
+  cyclesPerdantsMaxMarche: 2,
   plafondPerteJourUsdc: 20,
   arme: false,
 };
@@ -227,6 +310,20 @@ export const BORNES: Record<string, Borne> = {
   margeCompletionCents: { min: 0, max: 20, entier: false, pourquoi: 'exprime en cents par paire, nets de frais takers' },
   echeanceSortieS: { min: 5, max: 280, entier: true, pourquoi: 'le marche dure 300 s ; une echeance au-dela ne se declencherait jamais' },
   plafondPartsEnVol: { min: 5, max: 50_000, entier: true, pourquoi: 'au moins une jambe, et un plafond qui existe vraiment' },
+  // 🔴 `min: 1` et pas 0, ET C EST DELIBERE. La page envoie `Number(champ)`,
+  // qui vaut 0 quand le champ est ABSENT du formulaire : un plafond a 0 serait
+  // donc le signe d un panel plus vieux que le moteur. Avec min 1, ce cas est
+  // REFUSE bruyamment au lieu de bloquer tout en silence.
+  expositionMaxUsdc: { min: 1, max: 10_000, entier: false, pourquoi: 'l argent engage au total, ordres vivants compris ; c est le plafond qui manquait quand 5 $ demandes en ont engage 20' },
+  cyclesMax: { min: 1, max: 4, entier: true, pourquoi: '1 = on se concentre sur un marche a la fois ; chaque cycle supplementaire multiplie le montant par cycle' },
+  recotationsMax: { min: 0, max: 200, entier: true, pourquoi: 'un re-cotage = une annulation + une pose ; 0 = on ne poursuit jamais le contact' },
+  decalagePauseS: { min: 0, max: 300, entier: true, pourquoi: 'pause sur le marche apres un cycle perdant ; 0 = on reessaie tout de suite' },
+  prixSeuilCents: { min: 2, max: 99, entier: true, pourquoi: 'le prix TAKER (meilleur ask) qui declenche le cycle ; notre achat se pose un tick EN DESSOUS' },
+  prixMaxPoursuiteCents: { min: 2, max: 99, entier: true, pourquoi: 'au-dela de ce prix taker on ne poursuit plus l entree : le gain reste le spread, le prix d achat monte' },
+  fenetreTendance: { min: 3, max: 200, entier: true, pourquoi: 'nombre des derniers echanges qui jugent la tendance ; sous 3 c est du bruit' },
+  tendanceMiniPct: { min: 51, max: 100, entier: false, pourquoi: '82 % des echanges sont des achats agressifs en marche ordinaire (mesure du 02/12/2026) : un seuil sous ca ne dit rien' },
+  plafondPerteMarcheUsdc: { min: 0.1, max: 10_000, entier: false, pourquoi: 'au-dela, ce marche est abandonne pour la journee' },
+  cyclesPerdantsMaxMarche: { min: 1, max: 20, entier: true, pourquoi: 'un marche qui nous prend N cycles de suite ne nous convient pas' },
   plafondPerteJourUsdc: { min: 0, max: 10_000, entier: false, pourquoi: 'coupe-circuit en USDC ; 0 desarme a la premiere perte' },
 };
 
@@ -322,10 +419,64 @@ export function valider(brut: unknown): Verdict {
   // ⚠️ En aller-retour, la coupe doit pouvoir arriver AVANT la fin du marche.
   // Si le delai depasse l echeance, c est l echeance qui soldera — et le
   // reglage affiche mentirait sur ce qui va se passer.
-  if (sortie.mode === 'ALLER_RETOUR' && sortie.delaiCoupeMs / 1000 > sortie.echeanceSortieS) {
+  // 🔴 `SEUIL_TENDANCE` porte EXACTEMENT le meme risque de stock que
+  // l aller-retour — c est le meme cycle, avec un autre declencheur d entree.
+  // Oublier ce mode ici laisserait passer une coupe qui n arrive jamais.
+  if (sortie.mode !== 'ENSEMBLES' && sortie.delaiCoupeMs / 1000 > sortie.echeanceSortieS) {
     refus.push(
       `delaiCoupeMs (${sortie.delaiCoupeMs} ms) depasse echeanceSortieS (${sortie.echeanceSortieS} s) : ` +
         `c est l echeance qui couperait, et ce reglage-ci n aurait aucun effet`,
+    );
+  }
+
+  // 🔴 LES PLAFONDS D ARGENT DOIVENT ETRE COHERENTS ENTRE EUX, sinon le panel
+  // MENT sur ce qui va se passer. C est exactement ce qui s est produit le
+  // 02/12/2026 : « 5 $ par cycle » etait vrai, et le moteur en a engage 20 —
+  // parce que rien ne disait combien de cycles pouvaient vivre ensemble.
+  if (sortie.montantUsdc > 0) {
+    if (sortie.montantUsdc > sortie.expositionMaxUsdc) {
+      refus.push(
+        `montantUsdc (${sortie.montantUsdc} $) depasse expositionMaxUsdc (${sortie.expositionMaxUsdc} $) : ` +
+          `aucun cycle ne pourrait s ouvrir`,
+      );
+    } else if (sortie.cyclesMax * sortie.montantUsdc > sortie.expositionMaxUsdc) {
+      const tiennent = Math.floor(sortie.expositionMaxUsdc / sortie.montantUsdc);
+      refus.push(
+        `cyclesMax (${sortie.cyclesMax}) × montantUsdc (${sortie.montantUsdc} $) = ` +
+          `${(sortie.cyclesMax * sortie.montantUsdc).toFixed(2)} $ au-dela de expositionMaxUsdc ` +
+          `(${sortie.expositionMaxUsdc} $) : le panel promettrait ${sortie.cyclesMax} cycles quand ` +
+          `${tiennent} seulement peuvent s ouvrir. Poser cyclesMax a ${tiennent}, ou monter le plafond.`,
+      );
+    }
+  }
+  // ─────────────────────────────────────────────── le mode SEUIL_TENDANCE
+  if (sortie.mode === 'SEUIL_TENDANCE') {
+    if (sortie.prixMaxPoursuiteCents < sortie.prixSeuilCents) {
+      refus.push(
+        `prixMaxPoursuiteCents (${sortie.prixMaxPoursuiteCents}) est SOUS prixSeuilCents ` +
+          `(${sortie.prixSeuilCents}) : le cycle serait au-dela du plafond de poursuite des sa ` +
+          `premiere seconde, donc jamais re-cote`,
+      );
+    }
+    // L entree est un tick SOUS le seuil, et la vente un spread au-dessus
+    // d elle : les deux doivent tenir sur la grille 1–99.
+    const entree = sortie.prixSeuilCents - 1;
+    const sortiePrix = entree + sortie.spreadCibleCents;
+    if (entree < 1 || sortiePrix > 99) {
+      refus.push(
+        `avec prixSeuilCents ${sortie.prixSeuilCents} et un spread de ${sortie.spreadCibleCents}c, ` +
+          `on acheterait a ${entree} et revendrait a ${sortiePrix} — hors de la grille 1–99`,
+      );
+    }
+  }
+
+  // Le plafond par marche doit pouvoir mordre AVANT le coupe-circuit du jour,
+  // sinon il est decoratif : c est le jour qui aurait tout arrete d abord.
+  if (sortie.plafondPerteJourUsdc > 0 && sortie.plafondPerteMarcheUsdc > sortie.plafondPerteJourUsdc) {
+    refus.push(
+      `plafondPerteMarcheUsdc (${sortie.plafondPerteMarcheUsdc} $) depasse plafondPerteJourUsdc ` +
+        `(${sortie.plafondPerteJourUsdc} $) : le coupe-circuit du jour arriverait d abord, et ` +
+        `l abandon de marche ne se declencherait jamais`,
     );
   }
 

@@ -54,6 +54,8 @@ import {
   DEFAUTS,
   type Reglages,
 } from './reglages.ts';
+import { porteRisque, coutUsdc, type Verdict as VerdictRisque } from './risque.ts';
+import { Tendance, type Lecture } from './tendance.ts';
 
 const PORT = Number(process.env.PORT_MOTEUR ?? 8093);
 /**
@@ -131,11 +133,19 @@ type Cycle = {
   no: PlaceEnFile;
   jetonYes: string;
   jetonNo: string;
+  /** Les noms des deux cotes tels que la place les donne. Voir `Marche.etiquettes`. */
+  etiquettes: [string, string];
   etat: EtatCycle;
   aBlanc: boolean;
   /** Remplissage CONFIRME par le canal `user`, en parts. */
   servieYes: number;
   servieNo: number;
+  /**
+   * La perte REELLE de ce cycle, en USDC, posee au moment ou l on solde une
+   * jambe seule. Portee par le cycle plutot que recalculee a la cloture : un
+   * second calcul « a peu pres pareil » est ce qui fait diverger un livre.
+   */
+  perteUsdc: number;
 };
 
 const cycles = new Map<string, Cycle>();
@@ -291,7 +301,47 @@ async function relireReglages(): Promise<void> {
     }
   }
   if (!armeAvant && reglages.arme) {
-    emettre('ARME', `🔴 ARME — ${reglages.taillePartsParJambe} parts/jambe, seuil ${reglages.margeMiniCents}c, decalage ${reglages.decalageTicks} tick(s)`);
+    // 🔴 LE MESSAGE DOIT DECRIRE LE MODE EN COURS. La premiere version disait
+    // toujours « N parts/jambe, seuil Nc » — les parametres des ENSEMBLES —
+    // meme en aller-retour, ou la taille vient du MONTANT. Raoul a lu
+    // « arme 5 parts/jambe » alors qu il avait pose 10 $, et a cru que la
+    // taille etait fausse. Un message qui decrit autre chose que ce qui tourne
+    // est pire qu un message absent.
+    const quoi =
+      reglages.mode === 'ALLER_RETOUR'
+        ? `aller-retour, ${reglages.montantUsdc > 0 ? `${reglages.montantUsdc} $ par cycle` : `${reglages.taillePartsParJambe} parts`}, spread ${reglages.spreadCibleCents}c, decalage ${reglages.decalageTicks} tick(s), coupe a ${reglages.delaiCoupeMs} ms`
+        : `ensembles complets, ${reglages.taillePartsParJambe} parts/jambe, seuil ${reglages.margeMiniCents}c, decalage ${reglages.decalageTicks} tick(s)`;
+    emettre('ARME', `🔴 ARME — ${quoi}`);
+  }
+
+  // 🔴 ET ON JETTE LES CYCLES DE L AUTRE REGIME.
+  //
+  // Un cycle cree A BLANC est une SIMULATION. Quand on arme, il reste en
+  // memoire avec `aBlanc: true` et occupe son creneau de marche POUR TOUJOURS :
+  // la reconciliation le saute (`if (x.aBlanc) continue`), son remplissage est
+  // estime au lieu d etre confirme, et `tenterTour` refuse d ouvrir un VRAI
+  // cycle la-dessus (`tours.has(slug)`). Resultat : on arme, et la moitie des
+  // marches suivis sont des fantomes. Le journal se tait, et on croit que rien
+  // ne part. Signale par Raoul le 02/12/2026 — un ordre partait bien, mais sur
+  // un seul des deux marches.
+  //
+  // La reciproque est vraie aussi : en desarmant, un cycle REEL ne doit pas
+  // continuer a etre suivi comme s il allait etre servi — ses ordres viennent
+  // d etre retires juste au-dessus.
+  if (armeAvant !== reglages.arme) {
+    for (const x of [...tours.values()]) {
+      if (x.aBlanc === !reglages.arme) continue; // deja du bon regime
+      emettre('ETAT', `cycle ${x.aBlanc ? 'a blanc' : 'reel'} abandonne sur ${x.slug.replace('btc-updown-5m-', '')} : l armement a change, son creneau est libere`, { slug: x.slug, etaitABlanc: x.aBlanc });
+      x.etat = 'EXPIRE';
+      x.tFin = Date.now();
+      cloreTour(x);
+    }
+    for (const c of [...cycles.values()]) {
+      if (c.aBlanc === !reglages.arme) continue;
+      emettre('ETAT', `cycle ${c.aBlanc ? 'a blanc' : 'reel'} abandonne sur ${c.slug.replace('btc-updown-5m-', '')} : l armement a change`, { slug: c.slug, etaitABlanc: c.aBlanc });
+      c.etat = 'EXPIRE';
+      clore(c);
+    }
   }
 }
 
@@ -347,6 +397,137 @@ function marquerSucces(slug: string): void {
   pauses.delete(slug);
 }
 
+/**
+ * Une pause VOULUE, pas un recul apres panne : le `decalagePauseS` du panel,
+ * pose apres un cycle perdant. Elle passe par la meme table que le recul —
+ * `enPause()` les lit toutes les deux — mais sans toucher au compteur
+ * exponentiel : un cycle perdu n est pas une erreur technique.
+ */
+function pauserMarche(slug: string, ms: number, pourquoi: string): void {
+  if (ms <= 0) return;
+  const p = pauses.get(slug) ?? { jusqua: 0, suite: 0 };
+  p.jusqua = Math.max(p.jusqua, Date.now() + ms);
+  pauses.set(slug, p);
+  emettre('ETAT', `pause de ${Math.round(ms / 1000)} s sur ${court(slug)} — ${pourquoi}`, { slug, pauseMs: ms, pourquoi });
+}
+
+// ═══════════════════════════════════════════════════════ LE LIVRE DU RISQUE
+//
+// 🔴 CE QUE LE MOTEUR DOIT SAVOIR AVANT D ENGAGER UN DOLLAR, et il ne le
+// savait pas. Trois tables, et chacune ferme un trou mesure le 02/12/2026 :
+//
+//   `verrouilles`     un marche ou un cycle a ete BOUCLE EN GAIN n en recoit
+//                     plus. Sans ca, le bot rejouait le meme marche jusqu a
+//                     rendre son gain.
+//   `pertesMarche`    la perte realisee PAR marche. `plafondPerteJourUsdc`
+//                     existait deja, mais il faut avoir tout perdu sur la
+//                     journee pour qu il morde : un marche qui nous prend
+//                     2 $ trois fois de suite ne declenchait rien.
+//   `perdantsMarche`  le nombre de cycles perdus par marche. Un marche peut
+//                     nous etre defavorable sans couter cher — il faut
+//                     quand meme en partir.
+
+/**
+ * 🔴 LE VERROU D OUVERTURE, et c est la piece qui manquait vraiment.
+ *
+ * `setInterval(tour, 250)` ne SERIALISE PAS : il relance la boucle toutes les
+ * 250 ms sans attendre que la precedente ait fini. Or une ouverture dure 35 a
+ * 85 ms (signature + aller-retour vers la place) entre sa porte `tours.has()`
+ * et son `tours.set()` final. Deux passes pouvaient donc franchir la meme
+ * porte et poser DEUX achats sur le MEME marche — chacun au montant plein.
+ * C est une partie du « 5 $ demandes, 20 $ engages » du 02/12/2026.
+ *
+ * Un slug dans cette table veut dire « une ouverture est en vol ici ». Elle est
+ * posee et retiree SYNCHRONIQUEMENT, donc aucune seconde passe ne peut entrer.
+ */
+const ouvertures = new Set<string>();
+/** Vrai pendant qu une passe de `tour()` tourne. Meme raison : pas de re-entree. */
+let tourEnCours = false;
+
+/** Marches ou un cycle a ete boucle en GAIN : on n y revient pas de la journee. */
+const verrouilles = new Set<string>();
+/** Perte REALISEE par marche, en USDC. Positive = on a perdu. */
+const pertesMarche = new Map<string, number>();
+/** Cycles clos en perte par marche. */
+const perdantsMarche = new Map<string, number>();
+
+const court = (slug: string): string => slug.replace('btc-updown-5m-', '');
+
+/**
+ * 🔴 L ARGENT ENGAGE A CET INSTANT, EN DOLLARS. La mesure qui n existait pas :
+ * le moteur ne comptait que des PARTS (`bilan.partsEnVol`), et 100 parts valent
+ * 50 $ a p = 0,50. Un plafond en parts ne peut donc pas borner un montant.
+ *
+ * On compte le PIRE CAS d un cycle vivant : tout son ordre d achat peut etre
+ * servi a l instant qui vient. Une cotation non servie n est pas une position,
+ * mais c est de l argent promis — et c est bien ca qu un plafond doit borner.
+ *
+ * Les cycles A BLANC comptent aussi : a blanc, toute la logique doit se
+ * comporter exactement comme armee, sinon le mode ne mesure rien.
+ */
+function expositionUsdc(): number {
+  let total = 0;
+  for (const x of tours.values()) total += coutUsdc(x.parts, enPrix(x.centsAchat));
+  for (const c of cycles.values()) {
+    total += coutUsdc(c.parts, enPrix(c.centsYes)) + coutUsdc(c.parts, enPrix(c.centsNo));
+  }
+  return Math.round(total * 100) / 100;
+}
+
+/** La perte REALISEE du jour, en USDC, positive. 0 si on est en gain. */
+const perteJourUsdc = (): number => Math.max(0, -bilanNet());
+
+/**
+ * 🔴 LA PORTE, ET IL N Y EN A QU UNE. Les deux modes passent par ici, avec le
+ * meme etat et les memes plafonds. Un refus est NOMME et journalise : un bot
+ * qui cesse d ouvrir sans dire pourquoi a l air casse, et c est exactement ce
+ * que Raoul a vu.
+ */
+function autoriserCycle(slug: string, montantUsdc: number, resteS: number): VerdictRisque {
+  const v = porteRisque(
+    { slug, montantUsdc, resteS },
+    {
+      cycleOuvert: tours.has(slug) || cycles.has(slug),
+      verrouille: verrouilles.has(slug),
+      enPauseJusqua: pauses.get(slug)?.jusqua ?? null,
+      perteUsdc: pertesMarche.get(slug) ?? 0,
+      cyclesPerdants: perdantsMarche.get(slug) ?? 0,
+    },
+    {
+      cyclesOuverts: tours.size + cycles.size,
+      expositionUsdc: expositionUsdc(),
+      perteJourUsdc: perteJourUsdc(),
+      maintenant: Date.now(),
+    },
+    reglages,
+  );
+  if (!v.ok) direRefus(slug, v.code, v.pourquoi);
+  return v;
+}
+
+/**
+ * Un refus de la porte, dit UNE FOIS PAR CAUSE ET PAR MARCHE toutes les 10 s.
+ * La boucle tourne 4 fois par seconde : sans ce filtre, un marche verrouille
+ * noierait le journal sous 240 lignes par minute et plus personne n y lirait
+ * rien.
+ */
+const dernierRefus = new Map<string, number>();
+function direRefus(slug: string, code: string, pourquoi: string): void {
+  const clef = `${slug}|${code}`;
+  const t = dernierRefus.get(clef) ?? 0;
+  if (Date.now() - t < 10_000) return;
+  dernierRefus.set(clef, Date.now());
+  // 🔴 CES QUATRE-LA SONT L ETAT NORMAL d un bot qui se concentre sur un seul
+  // marche, et les dire en rouge ferait croire a une panne. Mesure du
+  // 02/12/2026 : a `cyclesMax: 1` et `expositionMaxUsdc = montantUsdc`, le
+  // plafond d argent est atteint EN PERMANENCE des qu un cycle vit — c est le
+  // reglage qui marche, pas un incident.
+  const banal =
+    code === 'cycle_deja_ouvert' || code === 'cycles_max' || code === 'echeance' || code === 'exposition_max';
+  emettre(banal ? 'ETAT' : 'ENNUI', `refus d ouvrir sur ${court(slug)} [${code}] : ${pourquoi}`, { slug, code, pourquoi });
+  if (dernierRefus.size > 400) dernierRefus.clear();
+}
+
 // ═══════════════════════════════════════════════════════════════ la decision
 
 /**
@@ -355,16 +536,23 @@ function marquerSucces(slug: string): void {
  * L ordre des portes compte : les moins cheres d abord, pour que la boucle a
  * 250 ms ne fasse rien 99 % du temps.
  */
+/** Meme verrou que pour l aller-retour, meme raison. Voir `ouvertures`. */
 async function tenterOuvrir(m: Marche): Promise<void> {
-  if (cycles.has(m.slug)) return;
-  // 🔴 Le recul AVANT tout le reste : c est lui qui empeche la tempete.
-  if (enPause(m.slug)) return;
+  if (ouvertures.has(m.slug)) return;
+  ouvertures.add(m.slug);
+  try {
+    await ouvrirUnEnsemble(m);
+  } finally {
+    ouvertures.delete(m.slug);
+  }
+}
+
+async function ouvrirUnEnsemble(m: Marche): Promise<void> {
   const yes = carnets.connu(m.jetons[0]);
   const no = carnets.connu(m.jetons[1]);
   if (!yes || !no) return;
 
   const t = maintenantPlace();
-  if (m.fin - t < reglages.echeanceSortieS) return;
 
   // Porte de fraicheur ET de marge : `margeCents` rend null si un carnet n est
   // pas ancre ou date de plus de 1,5 s.
@@ -395,6 +583,12 @@ async function tenterOuvrir(m: Marche): Promise<void> {
 
   const parts = reglages.taillePartsParJambe;
   if (bilan.partsEnVol + parts * 2 > reglages.plafondPartsEnVol) return;
+
+  // 🔴 LA MEME PORTE QUE L ALLER-RETOUR, et le montant d un ensemble porte LES
+  // DEUX JAMBES : c est l argent qui sort si tout est servi. Le compter a une
+  // jambe laisserait passer le double du plafond.
+  const montant = coutUsdc(parts, enPrix(centsYes)) + coutUsdc(parts, enPrix(centsNo));
+  if (!autoriserCycle(m.slug, montant, m.fin - t).ok) return;
 
   emettre('OCCASION', `${m.slug.replace('btc-updown-5m-', '')} marge ${margeVisee}c a ${enPrix(centsYes)}/${enPrix(centsNo)} (haut de carnet ${marge}c)`, {
     slug: m.slug,
@@ -448,10 +642,12 @@ async function tenterOuvrir(m: Marche): Promise<void> {
     no: suiviNo,
     jetonYes: m.jetons[0],
     jetonNo: m.jetons[1],
+    etiquettes: m.etiquettes,
     etat: 'EN_FILE',
     aBlanc,
     servieYes: 0,
     servieNo: 0,
+    perteUsdc: 0,
   });
   if (!aBlanc) bilan.partsEnVol += parts * 2;
 
@@ -501,7 +697,7 @@ async function traiterBoiteux(c: Cycle): Promise<void> {
       bilan.ensemblesComplets += partsDetenues;
       bilan.acquisUsdc += gain * partsDetenues;
       bilan.completions += 1;
-      emettre('COMPLETION', `PRISE de la jambe ${detenueEstYes ? 'NO' : 'YES'} a ${enPrix(ask)} — gain net ${(gain * 100).toFixed(2)}c/part sur ${partsDetenues} parts`, {
+      emettre('COMPLETION', `PRISE de la jambe ${detenueEstYes ? c.etiquettes[1] : c.etiquettes[0]} a ${enPrix(ask)} — gain net ${(gain * 100).toFixed(2)}c/part sur ${partsDetenues} parts`, {
         slug: c.slug,
         prixPris: enPrix(ask),
         gainNetCents: Number((gain * 100).toFixed(2)),
@@ -564,10 +760,11 @@ async function traiterBoiteux(c: Cycle): Promise<void> {
 
   c.etat = 'SOLDE';
   bilan.jambesSoldees += partsDetenues;
+  c.perteUsdc = Math.max(0, perte * partsDetenues);
   bilan.realiseUsdc -= perte * partsDetenues;
   bilan.fraisUsdc += fraisTakerParPart(enPrix(bid)) * partsDetenues;
   bilan.coupes += 1;
-  emettre('COUPE', `🔴 jambe ${detenueEstYes ? 'YES' : 'NO'} seule SOLDEE a ${enPrix(bid)} sur ${c.slug.replace('btc-updown-5m-', '')} — ${(perte * 100).toFixed(2)}c/part de perte sur ${partsDetenues} parts, frais takers compris`, {
+  emettre('COUPE', `🔴 jambe ${detenueEstYes ? c.etiquettes[0] : c.etiquettes[1]} seule SOLDEE a ${enPrix(bid)} sur ${c.slug.replace('btc-updown-5m-', '')} — ${(perte * 100).toFixed(2)}c/part de perte sur ${partsDetenues} parts, frais takers compris`, {
     slug: c.slug,
     parts: partsDetenues,
     prixSortie: enPrix(bid),
@@ -584,6 +781,11 @@ function clore(c: Cycle): void {
   if (!c.aBlanc) bilan.partsEnVol = Math.max(0, bilan.partsEnVol - c.parts * 2);
   termines.push({ slug: c.slug, etat: c.etat, margeCents: c.margeViseeCents, parts: c.parts, gain: 0 });
   if (termines.length > 200) termines.shift();
+  // Les memes trois regles qu en aller-retour : un marche gagnant se verrouille,
+  // un marche perdant se met en pause et se compte. `COMPLET` est le seul etat
+  // gagnant d un ensemble ; `SOLDE` veut dire qu on a solde une jambe seule en
+  // croisant, donc en perte.
+  classerFinDeCycle(c.slug, c.etat === 'COMPLET', c.perteUsdc);
 
   // Coupe-circuit : la perte du jour depasse le plafond.
   if (bilanNet() < -reglages.plafondPerteJourUsdc && coupeCircuit === null) {
@@ -619,12 +821,48 @@ type Tour = {
   slug: string;
   fin: number;
   jeton: string;
-  cote: 'YES' | 'NO';
+  /**
+   * Le nom du cote travaille, TEL QUE LA PLACE LE NOMME (« Up » / « Down »).
+   * Plus un `'YES' | 'NO'` code en dur : voir `Marche.etiquettes`.
+   */
+  cote: string;
   parts: number;
   centsAchat: number;
   centsVente: number;
   etat: EtatTour;
   aBlanc: boolean;
+  /**
+   * 🔴 LES IDENTIFIANTS D ORDRE, ET LEUR ABSENCE A COUTE LA REVENTE.
+   *
+   * Le passeur rend `ordreId` sur chaque pose depuis toujours, et le moteur ne
+   * s en servait PAS : il reconnaissait ses remplissages par `(jeton, prix
+   * arrondi au cent)`. Trois facons dont ca perd une position :
+   *
+   *   1. APRES UN RE-COTAGE, `centsAchat` a change. L ancien ordre peut encore
+   *      etre servi — l annulation coute ~80 ms et peut echouer. Son
+   *      remplissage arrive au VIEUX prix, ne correspond a rien, et n est donc
+   *      attribue a aucun cycle : `achetees` reste a 0, aucune vente n est
+   *      posee, aucune coupe n est armee. On detient des parts dont le moteur
+   *      ne sait RIEN. C est « il ne revend pas quand il faut ».
+   *   2. DEUX CYCLES SUR LE MEME JETON a des prix differents s attribuaient
+   *      leurs remplissages l un a l autre des que les prix se croisaient.
+   *   3. UN PRIX D EXECUTION DIFFERENT du prix d ordre tombait dans le vide.
+   *
+   * On apparie donc par IDENTIFIANT. Le prix ne sert plus que de repli, et ce
+   * repli est JOURNALISE pour qu on le voie au lieu de le supposer.
+   */
+  idAchat: string | null;
+  idVente: string | null;
+  /**
+   * Les identifiants des ordres d achat ABANDONNES par un re-cotage. On les
+   * surveille encore : un ordre annule a pu etre servi juste avant de mourir,
+   * et ces parts-la sont a nous.
+   */
+  idsAbandonnes: string[];
+  /** Parts servies PAR ORDRE d achat. La somme fait `achetees`. */
+  achatsServis: Map<string, number>;
+  /** Parts servies PAR ORDRE de vente. La somme fait `vendues`. */
+  ventesServies: Map<string, number>;
   /** Parts achetees confirmees par le canal `user`. */
   achetees: number;
   /** Parts dont la vente est DEJA partie : evite de vendre deux fois. */
@@ -643,32 +881,137 @@ type Tour = {
   /** Combien de fois cet ordre a ete annule puis repose au contact. */
   requotes: number;
   tDernierRequote: number;
+  /**
+   * 🔴 LA PERTE REELLE DE CE CYCLE, en USDC, renseignee a la coupe. Elle est
+   * portee par le cycle et non recalculee a la cloture : un second calcul
+   * « a peu pres pareil » est exactement ce qui fait diverger un livre.
+   */
+  perteUsdc: number;
+  /**
+   * Le minuteur de la COUPE DURE. Voir `armerCoupe` : la coupe ne peut pas
+   * dependre de la boucle de 250 ms, qui attend des allers-retours reseau.
+   */
+  minuteurCoupe: ReturnType<typeof setTimeout> | null;
+  /** L instant ou la coupe DOIT partir. C est lui qui mesure le retard. */
+  coupeA: number | null;
 };
 
 const tours = new Map<string, Tour>();
 
 /** Choisit la jambe la plus ACCUEILLANTE : celle dont l ecart est le plus large. */
-function meilleureJambe(m: Marche): { jeton: string; cote: 'YES' | 'NO'; carnet: CarnetJeton; achat: number; vente: number; ecart: number } | null {
-  const candidats: { jeton: string; cote: 'YES' | 'NO'; carnet: CarnetJeton; achat: number; vente: number; ecart: number }[] = [];
+function meilleureJambe(m: Marche): Jambe | null {
+  const candidats: Jambe[] = [];
   for (const [i, jeton] of m.jetons.entries()) {
     const c = carnets.connu(jeton);
     if (!c || !c.exploitable()) continue;
     const a = c.meilleurAchat();
     const v = c.meilleureVente();
     if (a === null || v === null) continue;
-    candidats.push({ jeton, cote: i === 0 ? 'YES' : 'NO', carnet: c, achat: a, vente: v, ecart: v - a });
+    candidats.push({ jeton, cote: m.etiquettes[i] ?? (i === 0 ? 'Up' : 'Down'), carnet: c, achat: a, vente: v, ecart: v - a });
   }
   candidats.sort((x, y) => y.ecart - x.ecart);
   return candidats[0] ?? null;
 }
 
-async function tenterTour(m: Marche): Promise<void> {
-  if (tours.has(m.slug)) return;
-  if (enPause(m.slug)) return;
-  const t = maintenantPlace();
-  if (m.fin - t < reglages.echeanceSortieS) return;
+type Jambe = { jeton: string; cote: string; carnet: CarnetJeton; achat: number; vente: number; ecart: number };
 
-  const j = meilleureJambe(m);
+/**
+ * ═══ LE MODE SEUIL_TENDANCE : LA JAMBE QUI MONTE ET QUI A TOUCHE LE SEUIL ═══
+ *
+ * 🔴 `prixSeuilCents` EST UN PRIX TAKER — le meilleur ASK, celui qu on lit sur
+ * la page de Polymarket. Le declenchement est donc `meilleureVente >= seuil`,
+ * et NOTRE achat se pose un tick EN DESSOUS (`best_ask − 1`), jamais « au
+ * meilleur achat ». Sur un carnet a 1 cent d ecart les deux coincident ; des
+ * que l ecart s ouvre, `best_ask − 1` nous met EN TETE de la file des
+ * acheteurs, et c est tout l interet : la mesure du 02/12/2026 dit que seul le
+ * PRIX fait remonter dans une file prix-puis-temps.
+ *
+ * ⚠️ LA SYMETRIE DU CAHIER DES CHARGES EST GRATUITE ICI. « Si OUI baisse, NON
+ * monte » : comme on mesure la tendance des DEUX jetons separement sur le meme
+ * flux, le cote qui monte se presente de lui-meme. Il n y a pas de regle a
+ * ecrire pour ca — et c est tant mieux, une regle de symetrie posee a la main
+ * serait le genre de chose qui s inverse un jour en silence.
+ */
+function jambeSurSeuil(m: Marche): { jambe: Jambe; lecture: Lecture } | null {
+  const candidats: { jambe: Jambe; lecture: Lecture }[] = [];
+  for (const [i, jeton] of m.jetons.entries()) {
+    const c = carnets.connu(jeton);
+    if (!c || !c.exploitable()) continue;
+    const a = c.meilleurAchat();
+    const v = c.meilleureVente();
+    if (a === null || v === null) continue;
+    const lecture = tendanceDe(jeton).lire(reglages.fenetreTendance, reglages.tendanceMiniPct, v);
+    if (lecture.direction !== 'HAUSSIERE') continue;
+    // Le seuil porte sur le prix TAKER de CE jeton.
+    if (v < reglages.prixSeuilCents) continue;
+    // Et on ne demarre pas au-dela du plafond de poursuite : ce serait ouvrir
+    // un cycle qu on ne pourra jamais suivre.
+    if (v > reglages.prixMaxPoursuiteCents) continue;
+    candidats.push({
+      jambe: { jeton, cote: m.etiquettes[i] ?? (i === 0 ? 'Up' : 'Down'), carnet: c, achat: a, vente: v, ecart: v - a },
+      lecture,
+    });
+  }
+  // La plus franche d abord : la tendance la mieux etablie.
+  candidats.sort((x, y) => y.lecture.achatsPct - x.lecture.achatsPct);
+
+  // 🔴 LES DEUX COTES NE PEUVENT PAS MONTER DURABLEMENT ENSEMBLE, et si on les
+  // voit tous les deux haussiers, c est que la fenetre ne DISCRIMINE PAS.
+  //
+  // Pourquoi c est impossible : le marche est binaire, `p_up + p_down ≈ 1`. Si
+  // l ask de Up monte, celui de Down doit baisser. Les deux a la fois veut dire
+  // soit un spread qui se resserre des deux cotes, soit du bruit dans la
+  // fenetre — et dans les deux cas « la tendance » ne designe plus une
+  // direction : on ouvrirait un cycle sur un coup de des.
+  //
+  // On le DIT et on continue sur le plus franc : s arreter ici ferait taire le
+  // mode sans qu on sache pourquoi. Mais cette ligne au journal est le signe
+  // qu il faut relever `tendanceMiniPct` ou allonger `fenetreTendance`.
+  const [a, b] = candidats;
+  if (a !== undefined && b !== undefined && Date.now() - dernierDoubleHausse > 10_000) {
+    dernierDoubleHausse = Date.now();
+    emettre('ETAT', `⚠️ ${court(m.slug)} : les DEUX cotes se disent haussiers (${a.jambe.cote} ${a.lecture.achatsPct} %, ${b.jambe.cote} ${b.lecture.achatsPct} %) — impossible sur un marche binaire, la fenetre ne discrimine pas. On prend ${a.jambe.cote}, le plus franc, mais il faudrait relever tendanceMiniPct ou allonger fenetreTendance.`, {
+      slug: m.slug,
+      retenu: a.jambe.cote,
+      cotes: [a, b].map((x) => ({ cote: x.jambe.cote, achatsPct: x.lecture.achatsPct, deriveAskCents: x.lecture.deriveAskCents })),
+    });
+  }
+  return a ?? null;
+}
+
+/** Anti-repetition du signalement ci-dessus : la boucle tourne 4 fois par seconde. */
+let dernierDoubleHausse = 0;
+
+/**
+ * 🔴 LE VERROU, AVANT TOUT AWAIT. Voir `ouvertures` : sans lui, deux passes de
+ * la boucle franchissent la meme porte et posent deux achats sur le MEME
+ * marche. Le `finally` est obligatoire — un verrou qu une exception laisserait
+ * pose gelerait ce marche jusqu au redemarrage.
+ */
+async function tenterTour(m: Marche): Promise<void> {
+  if (ouvertures.has(m.slug)) return;
+  ouvertures.add(m.slug);
+  try {
+    await ouvrirUnTour(m);
+  } finally {
+    ouvertures.delete(m.slug);
+  }
+}
+
+async function ouvrirUnTour(m: Marche): Promise<void> {
+  const t = maintenantPlace();
+  const surSeuil = reglages.mode === 'SEUIL_TENDANCE';
+
+  // ═══ L ENTREE N A PAS LE MEME DECLENCHEUR SELON LE MODE, et c est la SEULE
+  // difference entre les deux : la machine qui suit (vente immediate, coupe
+  // dure, re-cotage, porte de risque) est rigoureusement la meme.
+  //
+  //   ALLER_RETOUR    on cherche l ecart de carnet le plus large, et on se pose
+  //                   a `meilleurAchat − decalageTicks`.
+  //   SEUIL_TENDANCE  on attend que le PRIX TAKER d un jeton qui monte touche
+  //                   `prixSeuilCents`, et on se pose a `best_ask − 1`.
+  const surLeSeuil = surSeuil ? jambeSurSeuil(m) : null;
+  const j = surSeuil ? (surLeSeuil?.jambe ?? null) : meilleureJambe(m);
   if (!j) return;
 
   // ════════════════════════════════════════════════════════════════════════
@@ -697,11 +1040,24 @@ async function tenterTour(m: Marche): Promise<void> {
   // carnet a 1 cent d ecart (le cas courant : 0,51 / 0,52) il n y a de place NI
   // pour ameliorer, NI pour un spread de 2 : les deux files se prennent par
   // l arriere, ou pas du tout.
-  const centsAchat = j.achat - reglages.decalageTicks;
+  //
+  // 🔴 EN `SEUIL_TENDANCE`, LE PRIX D ENTREE EST `best_ask − 1`, PAS LE
+  // MEILLEUR ACHAT. C est la convention du cahier des charges, et elle est
+  // deliberement plus avancee : sur un carnet a 1 cent d ecart les deux
+  // coincident, mais des que l ecart s ouvre on devient le MEILLEUR ACHAT,
+  // donc premier de la file. `decalageTicks` ne s applique pas dans ce mode —
+  // le seuil et le tick du taker suffisent a dire le prix.
+  const centsAchat = surSeuil ? j.vente - 1 : j.achat - reglages.decalageTicks;
   const centsVente = centsAchat + reglages.spreadCibleCents;
   if (centsAchat < 1 || centsVente > 99) return;
   if (centsAchat >= j.vente) return;
-  if (centsVente > j.vente) return;
+  // ⚠️ ET CETTE PORTE-LA NE S APPLIQUE PAS AU MODE SEUIL_TENDANCE. En
+  // aller-retour, une vente posee au-dessus du meilleur ask attend la ou
+  // personne ne vient, et l achat resterait nu jusqu a la coupe : on refuse. En
+  // `SEUIL_TENDANCE` on PARIE justement que le prix monte, donc une vente un
+  // cent au-dessus du ask est le propos meme du mode. On la laisse passer, et
+  // on le DIT dans le journal pour que ce ne soit pas une surprise.
+  if (!surSeuil && centsVente > j.vente) return;
 
   // Combien de parts sont devant nous a NOTRE prix. 0 = on est en tete de file,
   // et c est la seule situation ou la vitesse se met a compter.
@@ -727,20 +1083,42 @@ async function tenterTour(m: Marche): Promise<void> {
   }
   if (bilan.partsEnVol + parts > reglages.plafondPartsEnVol) return;
 
+  // 🔴 LA PORTE DE RISQUE, ET ELLE EST LE DERNIER MOT. Elle connait le montant
+  // REEL de cet ordre — `parts × prix`, pas le reglage — l argent deja engage
+  // ailleurs, les cycles vivants, les pertes du jour et de ce marche. Rien ne
+  // part sans son oui. Voir `src/risque.ts` pour les trois trous qu elle ferme.
+  const montant = coutUsdc(parts, enPrix(centsAchat));
+  if (!autoriserCycle(m.slug, montant, m.fin - t).ok) return;
+
   const tDecision = Date.now();
-  emettre('OCCASION', `${m.slug.replace('btc-updown-5m-', '')} ${j.cote} ecart ${j.ecart}c : acheter ${parts}@${enPrix(centsAchat)} puis revendre @${enPrix(centsVente)} (+${reglages.spreadCibleCents}c) — ${devantNous === 0 ? 'EN TETE DE FILE' : `${devantNous} parts devant nous`}`, {
+  // Le declencheur se LIT dans le journal : en seuil-tendance il faut pouvoir
+  // relire pourquoi ce cycle est parti, et sur quelle lecture de tendance.
+  const cause = surSeuil
+    ? `prix taker ${enPrix(j.vente)} au seuil de ${enPrix(reglages.prixSeuilCents)}, tendance HAUSSIERE (${surLeSeuil?.lecture.pourquoi ?? '?'})`
+    : `ecart ${j.ecart}c`;
+  emettre('OCCASION', `${court(m.slug)} ${j.cote} ${cause} : acheter ${parts}@${enPrix(centsAchat)} puis revendre @${enPrix(centsVente)} (+${reglages.spreadCibleCents}c) — ${devantNous === 0 ? 'EN TETE DE FILE' : `${devantNous} parts devant nous`}`, {
     slug: m.slug,
+    mode: reglages.mode,
     cote: j.cote,
     ecartCents: j.ecart,
     parts,
     prixAchat: enPrix(centsAchat),
     prixVente: enPrix(centsVente),
+    prixTaker: enPrix(j.vente),
     spreadCents: reglages.spreadCibleCents,
     gainSiBoucle: Number((gainAllerRetourMaker(reglages.spreadCibleCents) * parts).toFixed(4)),
     devantNous,
     enTeteDeFile: devantNous === 0,
-    decalageTicks: reglages.decalageTicks,
+    decalageTicks: surSeuil ? null : reglages.decalageTicks,
+    tendance: surLeSeuil?.lecture ?? null,
   });
+  if (surSeuil && centsVente > j.vente) {
+    emettre('ETAT', `⚠️ la vente se posera a ${enPrix(centsVente)}, soit ${centsVente - j.vente} cent(s) AU-DESSUS du prix taker du moment (${enPrix(j.vente)}) : elle n est servie que si le marche monte encore. C est le propos du mode, mais la coupe dure paiera si la tendance se retourne.`, {
+      slug: m.slug,
+      prixVente: enPrix(centsVente),
+      prixTaker: enPrix(j.vente),
+    });
+  }
 
   // 🔴 Releve AVANT la pose : une fois notre ordre accepte, le niveau nous
   // inclut, et on se compterait devant nous-memes.
@@ -751,6 +1129,7 @@ async function tenterTour(m: Marche): Promise<void> {
   let achatMs: number | null = null;
   let ok = true;
   let aBlanc = true;
+  let idAchat: string | null = null;
   if (passeur) {
     const signe = await passeur.preSigner(j.jeton, centsAchat, parts, false);
     if (signe.ordre === null) {
@@ -763,6 +1142,12 @@ async function tenterTour(m: Marche): Promise<void> {
     achatMs = r.dureeMs;
     ok = r.ok;
     aBlanc = r.statut === 'a_blanc';
+    // 🔴 L IDENTIFIANT, RETENU. C est par lui qu on reconnaitra NOS
+    // remplissages — voir `idAchat` dans le type `Tour`.
+    idAchat = r.ordreId;
+    if (ok && !aBlanc && idAchat === null) {
+      emettre('ENNUI', `🔴 l achat est accepte mais la place ne rend AUCUN identifiant d ordre — ses remplissages ne pourront etre reconnus que par leur prix, ce qui est fragile apres un re-cotage`, { slug: m.slug });
+    }
     if (!ok) {
       fileAchat.fermer();
       emettre('ACHAT', `REFUSE : ${r.refus ?? r.statut ?? '?'}${r.message ? ` — ${r.message}` : ''}`, { slug: m.slug, refus: r.refus, message: r.message });
@@ -781,6 +1166,11 @@ async function tenterTour(m: Marche): Promise<void> {
     centsVente,
     etat: 'ACHAT_POSE',
     aBlanc,
+    idAchat,
+    idVente: null,
+    idsAbandonnes: [],
+    achatsServis: new Map(),
+    ventesServies: new Map(),
     achetees: 0,
     couvertes: 0,
     vendues: 0,
@@ -794,6 +1184,9 @@ async function tenterTour(m: Marche): Promise<void> {
     latence: { achatMs, signatureVenteMs: null, venteMs: null },
     requotes: 0,
     tDernierRequote: Date.now(),
+    perteUsdc: 0,
+    minuteurCoupe: null,
+    coupeA: null,
   };
   marquerSucces(m.slug);
   tours.set(m.slug, leTour);
@@ -833,6 +1226,11 @@ async function tenterTour(m: Marche): Promise<void> {
 async function surRemplissageAchat(t: Tour, servies: number): Promise<void> {
   t.achetees = servies;
   if (t.tRemplissage === null) t.tRemplissage = Date.now();
+  // 🔴 LE CHRONO DEMARRE A LA PREMIERE PART SERVIE, et il ne redemarre jamais.
+  // `armerCoupe` refuse de re-armer : un remplissage par morceaux ne doit pas
+  // repousser la sortie forcee, sinon un achat servi en dix fois ne serait
+  // jamais coupe.
+  armerCoupe(t);
   const aCouvrir = servies - t.couvertes;
   if (aCouvrir <= 0) return;
   t.etat = 'ACHETE';
@@ -862,6 +1260,8 @@ async function surRemplissageAchat(t: Tour, servies: number): Promise<void> {
   if (resultat.ok) {
     t.couvertes += aCouvrir;
     t.etat = 'VENTE_POSEE';
+    // L identifiant de la SORTIE : c est par lui qu on saura qu elle est servie.
+    if (resultat.ordreId !== null) t.idVente = resultat.ordreId;
   }
 
   // 🔴 LE CHIFFRE QU IL FAUT VOIR : du remplissage de l achat a la vente
@@ -905,6 +1305,14 @@ async function recoterSiBesoin(x: Tour, force = false): Promise<boolean> {
   if (!force && reglages.requoterSiDeriveTicks <= 0) return false;
   if (x.achetees > 0) return false;
   if (!force && Date.now() - x.tDernierRequote < reglages.requoterMiniMs) return false;
+  // 🔴 LE PLAFOND DE POURSUITE. Un contact qui fuit se poursuit un cent a la
+  // fois, et chaque cent coute une annulation + une pose. Sans plafond, un
+  // marche qui derive emporte toute la cadence du passeur et on ne pose plus
+  // rien ailleurs.
+  if (!force && x.requotes >= reglages.recotationsMax) {
+    direRefus(x.slug, 'recotations_max', `${x.requotes} re-cotages sur ce cycle, plafond ${reglages.recotationsMax}`);
+    return false;
+  }
 
   const carnet = carnets.connu(x.jeton);
   if (!carnet || !carnet.exploitable()) return false;
@@ -912,16 +1320,65 @@ async function recoterSiBesoin(x: Tour, force = false): Promise<boolean> {
   const ask = carnet.meilleureVente();
   if (bid === null || ask === null) return false;
 
-  const cible = bid - reglages.decalageTicks;
+  // ═══ LA CIBLE DU RE-COTAGE DEPEND DU MODE, exactement comme a l ouverture.
+  //
+  // En `SEUIL_TENDANCE` on SUIT LE PRIX TAKER : l achat se maintient a
+  // `best_ask − 1`. Si le ask passe de 0,60 a 0,61, l achat se deplace de 0,59
+  // a 0,60. Trois garde-fous du cahier des charges, et ils sont tous les trois
+  // necessaires — poursuivre sans fin un marche qui s envole, c est acheter de
+  // plus en plus cher un aller-retour dont le gain reste le spread.
+  const surSeuil = reglages.mode === 'SEUIL_TENDANCE';
+  if (surSeuil && !force) {
+    if (ask > reglages.prixMaxPoursuiteCents) {
+      direRefus(x.slug, 'poursuite_plafonnee', `prix taker ${enPrix(ask)} au-dela du plafond de poursuite ${enPrix(reglages.prixMaxPoursuiteCents)} — on laisse l achat a ${enPrix(x.centsAchat)}`);
+      return false;
+    }
+    const lecture = tendanceDe(x.jeton).lire(reglages.fenetreTendance, reglages.tendanceMiniPct, ask);
+    if (lecture.direction !== 'HAUSSIERE') {
+      direRefus(x.slug, 'tendance_perdue', `la tendance n est plus haussiere (${lecture.pourquoi}) — on cesse de poursuivre`);
+      return false;
+    }
+  }
+  const cible = surSeuil ? ask - 1 : bid - reglages.decalageTicks;
   const derive = Math.abs(cible - x.centsAchat);
   if (!force && derive < reglages.requoterSiDeriveTicks) return false;
 
   // Le prix neuf doit tenir dans l ecart, exactement comme a l ouverture :
   // sinon on remplacerait un ordre hors marche par un autre ordre hors marche.
   const venteCible = cible + reglages.spreadCibleCents;
-  if (cible < 1 || venteCible > 99 || cible >= ask || venteCible > ask) return false;
+  // Meme nuance qu a l ouverture : en seuil-tendance, une vente au-dessus du
+  // ask est voulue, donc elle ne doit pas interdire le re-cotage.
+  if (cible < 1 || venteCible > 99 || cible >= ask || (!surSeuil && venteCible > ask)) {
+    // 🔴 ET ON LE DIT. Ce refus etait MUET, et c est ce que Raoul a vu comme
+    // « il ne requote pas » : sur un carnet a 1 cent d ecart — le cas courant —
+    // un spread de 2 cents rend `venteCible > ask` TOUJOURS vrai, donc aucun
+    // re-cotage, jamais, sans une ligne de journal pour le dire.
+    direRefus(x.slug, 'recotage_hors_ecart', `achat ${enPrix(cible)} / vente ${enPrix(venteCible)} ne tiennent pas dans l ecart ${enPrix(bid)}–${enPrix(ask)} (spread vise ${reglages.spreadCibleCents}c)`);
+    return false;
+  }
+
+  // 🔴 ET LA TAILLE SE RECALCULE AU PRIX NEUF. C est la seconde cause du « 5 $
+  // devenus 10 $ » : on reposait `x.parts` — la taille decidee au PREMIER prix
+  // — a un prix qui a monte. 10 parts a 0,50 font 5,00 $ ; les memes 10 parts
+  // a 0,60 en font 6,00 $, et ainsi de suite a chaque re-cotage, sans qu aucune
+  // porte ne soit franchie puisque la taille en parts n avait pas change.
+  let parts = x.parts;
+  if (reglages.montantUsdc > 0) {
+    const p = partsPourMontant(reglages.montantUsdc, enPrix(cible));
+    if (p === null) {
+      direRefus(x.slug, 'montant_insuffisant', `${reglages.montantUsdc} $ ne paient pas 5 parts a ${enPrix(cible)} — on ne re-cote pas`);
+      return false;
+    }
+    parts = p;
+  }
+  const montant = coutUsdc(parts, enPrix(cible));
+  if (reglages.montantUsdc > 0 && montant > reglages.montantUsdc + 0.0051) {
+    direRefus(x.slug, 'montant_par_cycle', `le re-cotage a ${enPrix(cible)} engagerait ${montant.toFixed(2)} $ pour un montant par cycle de ${reglages.montantUsdc} $`);
+    return false;
+  }
 
   const avant = x.centsAchat;
+  const partsAvant = x.parts;
   if (passeur) {
     const r = await passeur.retirer(x.jeton);
     if (r.ennui) {
@@ -929,9 +1386,24 @@ async function recoterSiBesoin(x: Tour, force = false): Promise<boolean> {
       return false;
     }
   }
+  // 🔴 L ANCIEN ORDRE RESTE SOUS SURVEILLANCE, et c est la correction qui
+  // compte. L annulation coute ~80 ms et peut echouer : l ordre a pu etre servi
+  // juste avant de mourir. Ces parts sont A NOUS. Avant, son remplissage
+  // arrivait au VIEUX prix, ne correspondait a rien, et on detenait des parts
+  // dont le moteur ne savait rien — ni vente posee, ni coupe armee.
+  if (x.idAchat !== null) {
+    x.idsAbandonnes.push(x.idAchat);
+    // On n en garde que quelques-uns : au-dela, l ordre est mort depuis
+    // longtemps et la reconciliation a eu le temps de voir la position.
+    if (x.idsAbandonnes.length > 5) x.idsAbandonnes.shift();
+  }
 
   x.centsAchat = cible;
   x.centsVente = venteCible;
+  // Le compteur de parts en vol suit la taille REELLE : `cloreTour` retirera
+  // `x.parts`, donc il faut que les deux parlent de la meme chose.
+  if (!x.aBlanc) bilan.partsEnVol = Math.max(0, bilan.partsEnVol - x.parts + parts);
+  x.parts = parts;
   x.requotes += 1;
   x.tDernierRequote = Date.now();
   // 🔴 La vente pre-signee portait l ANCIEN prix : elle est perimee. La garder
@@ -940,33 +1412,41 @@ async function recoterSiBesoin(x: Tour, force = false): Promise<boolean> {
   x.venteSignee = null;
   // Et la place en file se remesure au niveau neuf.
   x.fileAchat.fermer();
-  x.fileAchat = new PlaceEnFile(carnet, true, cible, x.parts);
+  x.fileAchat = new PlaceEnFile(carnet, true, cible, parts);
 
   let poseMs: number | null = null;
   if (passeur) {
-    const signe = await passeur.preSigner(x.jeton, cible, x.parts, false);
+    const signe = await passeur.preSigner(x.jeton, cible, parts, false);
     if (signe.ordre === null) {
       emettre('ENNUI', `re-cotage : signature de l achat en echec (${signe.ennui})`, { slug: x.slug });
       return false;
     }
-    const pose = await passeur.posterSigne(signe.ordre, { jeton: x.jeton, cents: cible, parts: x.parts }, 'ACHAT maker (re-cote)');
+    const pose = await passeur.posterSigne(signe.ordre, { jeton: x.jeton, cents: cible, parts }, 'ACHAT maker (re-cote)');
     poseMs = pose.dureeMs;
     x.latence.achatMs = pose.dureeMs;
     if (!pose.ok) {
-      emettre('ACHAT', `re-cotage REFUSE : ${pose.refus ?? pose.statut ?? '?'}`, { slug: x.slug, refus: pose.refus });
+      // 🔴 ON N A PLUS D ORDRE D ACHAT VIVANT. Le dire, et le dire dans l etat :
+      // sans ca le moteur se croirait en file alors qu il n y est plus — c est
+      // la situation que la reconciliation rattrape, 5 secondes plus tard.
+      x.idAchat = null;
+      emettre('ACHAT', `re-cotage REFUSE : ${pose.refus ?? pose.statut ?? '?'} — plus aucun achat en file sur ${court(x.slug)}`, { slug: x.slug, refus: pose.refus });
       return false;
     }
-    const sv = await passeur.preSigner(x.jeton, venteCible, x.parts, true);
+    x.idAchat = pose.ordreId;
+    const sv = await passeur.preSigner(x.jeton, venteCible, parts, true);
     x.latence.signatureVenteMs = sv.dureeMs;
     if (sv.ordre !== null) x.venteSignee = sv.ordre;
   }
 
-  emettre('ACHAT', `RE-COTE ${enPrix(avant)} -> ${enPrix(cible)} sur ${x.slug.replace('btc-updown-5m-', '')} ${x.cote} (derive ${derive} tick(s), ${x.requotes}e fois)${poseMs === null ? '' : ` en ${poseMs.toFixed(0)} ms`} — devant nous ${x.fileAchat.devantAuDepart} parts`, {
+  emettre('ACHAT', `RE-COTE ${enPrix(avant)} -> ${enPrix(cible)} sur ${court(x.slug)} ${x.cote} (derive ${derive} tick(s), ${x.requotes}e fois)${partsAvant === parts ? '' : `, taille ${partsAvant} -> ${parts} parts pour tenir les ${reglages.montantUsdc} $`}${poseMs === null ? '' : ` en ${poseMs.toFixed(0)} ms`} — devant nous ${x.fileAchat.devantAuDepart} parts`, {
     slug: x.slug,
     de: enPrix(avant),
     vers: enPrix(cible),
     deriveTicks: derive,
     requotes: x.requotes,
+    parts,
+    partsAvant,
+    montantUsdc: montant,
     devantNous: x.fileAchat.devantAuDepart,
     poseMs: poseMs === null ? null : Math.round(poseMs),
   });
@@ -1011,14 +1491,19 @@ async function reconcilier(): Promise<void> {
     return;
   }
   reconciliations += 1;
-  // Index par jeton+prix : c est ainsi que le moteur identifie ses cotations.
+  // Deux index : par IDENTIFIANT quand on l a — c est sans ambiguite — et par
+  // jeton+prix en repli, pour les ordres dont la place n a pas rendu d id.
   const vus = new Set(ouverts.map((o) => `${o.jeton}@${o.cents}`));
+  const vusIds = new Set(ouverts.map((o) => o.id));
+  /** Notre ordre vit-il encore ? Par id si on l a, par prix sinon. */
+  const vivant = (id: string | null, jeton: string, cents: number): boolean =>
+    id !== null ? vusIds.has(id) : vus.has(`${jeton}@${cents}`);
 
   for (const x of tours.values()) {
     if (x.aBlanc) continue;
 
     // La cotation d ACHAT, attendue tant que rien n est servi.
-    if (x.achetees === 0 && !vus.has(`${x.jeton}@${x.centsAchat}`)) {
+    if (x.achetees === 0 && !vivant(x.idAchat, x.jeton, x.centsAchat)) {
       ordresDisparus += 1;
       emettre('ENNUI', `🔴 notre ACHAT ${x.parts}@${enPrix(x.centsAchat)} sur ${x.slug.replace('btc-updown-5m-', '')} a DISPARU du carnet de la place — on repose au contact`, {
         slug: x.slug,
@@ -1034,7 +1519,7 @@ async function reconcilier(): Promise<void> {
 
     // La cotation de VENTE, attendue des qu on detient des parts non vendues.
     const detenues = x.achetees - x.vendues;
-    if (detenues > 0 && x.couvertes > 0 && !vus.has(`${x.jeton}@${x.centsVente}`)) {
+    if (detenues > 0 && x.couvertes > 0 && !vivant(x.idVente, x.jeton, x.centsVente)) {
       ordresDisparus += 1;
       // 🔴 On ne repose PAS la vente a l aveugle. Si elle a disparu alors qu on
       // detient du stock, on ne sait pas POURQUOI — et re-poster pourrait
@@ -1061,15 +1546,20 @@ async function reconcilier(): Promise<void> {
   // On ne les annule PAS d office : ce compte pourrait porter autre chose que
   // nos cycles. On les NOMME, fort, et la decision reste humaine.
   const attendus = new Set<string>();
+  const attendusIds = new Set<string>();
   for (const x of tours.values()) {
     attendus.add(`${x.jeton}@${x.centsAchat}`);
     attendus.add(`${x.jeton}@${x.centsVente}`);
+    // Les identifiants AUSSI, y compris ceux qu un re-cotage a abandonnes : un
+    // ordre qu on vient d annuler peut apparaitre encore ouvert pendant un
+    // aller-retour, et le compter orphelin ferait crier le journal pour rien.
+    for (const id of [x.idAchat, x.idVente, ...x.idsAbandonnes]) if (id !== null) attendusIds.add(id);
   }
   for (const c of cycles.values()) {
     attendus.add(`${c.jetonYes}@${c.centsYes}`);
     attendus.add(`${c.jetonNo}@${c.centsNo}`);
   }
-  const orphelins = ouverts.filter((o) => !attendus.has(`${o.jeton}@${o.cents}`));
+  const orphelins = ouverts.filter((o) => !attendusIds.has(o.id) && !attendus.has(`${o.jeton}@${o.cents}`));
   nbOrphelins = orphelins.length;
   // On ne crie qu au CHANGEMENT, pas toutes les 5 secondes.
   if (orphelins.length > 0 && orphelins.length !== dernierNbOrphelins) {
@@ -1081,11 +1571,165 @@ async function reconcilier(): Promise<void> {
   dernierNbOrphelins = orphelins.length;
 }
 
+// ═══════════════════════════════════════════════════════════ LA COUPE DURE
+//
+// 🔴 ELLE NE PEUT PAS DEPENDRE DE LA BOUCLE DE DECISION, et c est le defaut
+// qui a laisse des positions ouvertes le 02/12/2026 avec 8 000 ms au panel.
+//
+// La boucle tourne toutes les 250 ms, mais elle `await` : une reconciliation
+// signee, puis par cycle un re-cotage qui vaut annulation + deux signatures +
+// pose. Chacun est un aller-retour vers la place — 32 ms depuis le VPS, 83 ms
+// d ici, et sans plafond si le reseau bronche. La coupe arrivait donc « quand
+// la boucle y arrivait ». Un minuteur, lui, tire a l heure.
+//
+// ⚠️ Et le minuteur ne remplace pas le filet : si le PROCESSUS est occupe, le
+// minuteur attend son tour comme tout le monde. Ce qu il garantit, c est qu
+// aucun autre travail ne se met DEVANT la coupe dans la file d evenements.
+
+/** Cycles en cours de coupe : une coupe ne doit jamais partir deux fois. */
+const coupesEnCours = new Set<string>();
+
+/**
+ * Pose le minuteur de coupe a `tRemplissage + delaiCoupeMs`. Appelee a la
+ * PREMIERE execution, et jamais re-armee ensuite : le chrono demarre a la
+ * premiere part servie, pas a la derniere.
+ */
+function armerCoupe(x: Tour): void {
+  if (x.minuteurCoupe !== null) return;
+  const depart = x.tRemplissage ?? Date.now();
+  const quand = depart + reglages.delaiCoupeMs;
+  x.coupeA = quand;
+  const dans = Math.max(0, quand - Date.now());
+  x.minuteurCoupe = setTimeout(() => {
+    x.minuteurCoupe = null;
+    // Le cycle a pu se boucler entre-temps : `couper` le verifie, mais on evite
+    // meme de la reveiller pour rien.
+    if (!tours.has(x.slug)) return;
+    if (x.achetees - x.vendues <= 0) return;
+    void couper(x, 'delai');
+  }, dans);
+  emettre('ETAT', `coupe dure armee sur ${court(x.slug)} dans ${dans} ms`, {
+    slug: x.slug,
+    coupeDansMs: dans,
+    coupeA: new Date(quand).toISOString(),
+  });
+}
+
+function desarmerCoupe(x: Tour): void {
+  if (x.minuteurCoupe === null) return;
+  clearTimeout(x.minuteurCoupe);
+  x.minuteurCoupe = null;
+}
+
+/**
+ * SOLDE LA POSITION EN CROISANT, rentable ou pas. Le marche bouge de 0,44 cent
+ * par seconde : attendre « encore un peu » est exactement ce qui transforme un
+ * spread de 2 cents en perte de 20.
+ *
+ * 🔴 ET ELLE MESURE SON PROPRE RETARD. `retardMs` est l ecart entre l instant
+ * ou la coupe DEVAIT partir et celui ou elle est partie. C est le chiffre du
+ * critere d acceptation du cahier des charges — « 100 % des coupes dures
+ * executees a l heure » — et il ne se mesure pas autrement.
+ */
+async function couper(x: Tour, raison: 'delai' | 'echeance' | 'kill'): Promise<void> {
+  if (coupesEnCours.has(x.slug)) return;
+  const detenues = x.achetees - x.vendues;
+  if (detenues <= 0) return;
+  coupesEnCours.add(x.slug);
+  desarmerCoupe(x);
+  try {
+    const retardMs = raison === 'delai' && x.coupeA !== null ? Date.now() - x.coupeA : null;
+    const depuisRemplissage = x.tRemplissage === null ? null : Date.now() - x.tRemplissage;
+    const carnet = carnets.connu(x.jeton);
+    const bid = carnet?.meilleurAchat() ?? null;
+    // 🔴 ON RETIRE LA VENTE MAKER D ABORD. La laisser vivre pendant qu on vend
+    // en croisant, c est vendre deux fois les memes parts — a decouvert.
+    if (passeur) await passeur.retirer(x.jeton);
+    if (bid === null) {
+      x.etat = 'EXPIRE';
+      emettre('COUPE', `🔴 ${detenues} parts a couper sur ${court(x.slug)} mais le carnet est illisible — position PORTEE`, {
+        slug: x.slug,
+        parts: detenues,
+        retardMs,
+      });
+    } else {
+      const cout = coutCoupeAllerRetour(enPrix(x.centsAchat), enPrix(bid));
+      const r = passeur ? await passeur.vendre(x.jeton, bid, detenues, false) : null;
+      x.etat = 'COUPE';
+      if (!r || r.ok) {
+        bilan.coupes += 1;
+        bilan.realiseUsdc -= cout * detenues;
+        bilan.fraisUsdc += fraisTakerParPart(enPrix(bid)) * detenues;
+        // La perte est PORTEE par le cycle : c est elle que la porte de risque
+        // relira pour decider d abandonner ce marche.
+        x.perteUsdc = Math.max(0, cout * detenues);
+      }
+      emettre('COUPE', `🔴 COUPE ${detenues} parts a ${enPrix(bid)} (achetees ${enPrix(x.centsAchat)}) apres ${depuisRemplissage ?? '?'} ms [${raison}]${retardMs === null ? '' : `, retard ${retardMs} ms`} — ${(cout * 100).toFixed(2)}c/part frais takers compris`, {
+        slug: x.slug,
+        parts: detenues,
+        prixSortie: enPrix(bid),
+        coutCents: Number((cout * 100).toFixed(2)),
+        perteUsdc: Number((cout * detenues).toFixed(4)),
+        raison,
+        retardMs,
+        refus: r?.refus ?? null,
+      });
+      if (retardMs !== null && retardMs > 300) {
+        emettre('ENNUI', `🔴 la coupe de ${court(x.slug)} est partie ${retardMs} ms APRES l heure (cible : 0, alerte au-dela de 300)`, { slug: x.slug, retardMs });
+      }
+    }
+    x.tFin = Date.now();
+    cloreTour(x);
+  } finally {
+    coupesEnCours.delete(x.slug);
+  }
+}
+
+/**
+ * 🔴 CE QU UN CYCLE LAISSE DERRIERE LUI. Trois regles du cahier des charges,
+ * et aucune n existait :
+ *
+ *   gagnant  -> le marche est VERROUILLE. On ne rejoue pas un marche ou l on
+ *               vient de gagner : on passe au suivant. Sans ca le bot rendait
+ *               son gain au meme carnet.
+ *   perdant  -> `decalagePauseS` sur ce marche, et les compteurs montent. Deux
+ *               cycles perdus ici (reglage) et on l abandonne pour la journee.
+ *   neutre   -> rien. Un cycle expire sans remplissage n a rien appris.
+ */
+function classerFinDeCycle(slug: string, gagnant: boolean, perteUsdc: number): void {
+  if (gagnant) {
+    verrouilles.add(slug);
+    emettre('ETAT', `${court(slug)} VERROUILLE : un cycle y a ete boucle en gain, on passe au marche suivant`, { slug });
+    return;
+  }
+  if (perteUsdc <= 0) return;
+  pertesMarche.set(slug, (pertesMarche.get(slug) ?? 0) + perteUsdc);
+  perdantsMarche.set(slug, (perdantsMarche.get(slug) ?? 0) + 1);
+  pauserMarche(slug, reglages.decalagePauseS * 1000, `cycle perdant (${perteUsdc.toFixed(2)} $)`);
+  const n = perdantsMarche.get(slug) ?? 0;
+  const p = pertesMarche.get(slug) ?? 0;
+  if (n >= reglages.cyclesPerdantsMaxMarche || p >= reglages.plafondPerteMarcheUsdc) {
+    emettre('ENNUI', `${court(slug)} ABANDONNE : ${n} cycle(s) perdant(s) pour ${p.toFixed(2)} $ — plus aucune entree sur ce marche aujourd hui`, {
+      slug,
+      cyclesPerdants: n,
+      perteUsdc: Number(p.toFixed(4)),
+    });
+  }
+}
+
 async function avancerTours(): Promise<void> {
   const t = maintenantPlace();
   await reconcilier();
   for (const x of [...tours.values()]) {
-    // Le re-cotage d abord : il ne concerne que les ordres dont rien n a ete
+    // 🔴 UNE SORTIE MANQUANTE SE REPOSE, A CHAQUE PASSAGE. Ce qui n allait pas :
+    // la vente partait UNE FOIS, sur la trame du remplissage. Refusee — plafond
+    // de cadence, `post_only_would_cross`, exception reseau — plus rien ne la
+    // reposait, et les parts restaient nues. Le cahier des charges le dit
+    // autrement : « la sortie est posee apres CHAQUE execution d entree ».
+    // `surRemplissageAchat` est idempotente : elle ne couvre que `achetees −
+    // couvertes`, donc ce rappel ne peut pas vendre deux fois.
+    if (x.achetees > x.couvertes) await surRemplissageAchat(x, x.achetees);
+    // Le re-cotage ensuite : il ne concerne que les ordres dont rien n a ete
     // servi, et il doit arriver AVANT qu on juge de l echeance.
     await recoterSiBesoin(x);
     // A blanc, on simule le remplissage par l estimation de file : c est tout
@@ -1117,38 +1761,22 @@ async function avancerTours(): Promise<void> {
     const depuisRemplissage = x.tRemplissage === null ? null : Date.now() - x.tRemplissage;
     const tropLong = depuisRemplissage !== null && depuisRemplissage > reglages.delaiCoupeMs;
 
-    // 🔴 LA COUPE. On detient des parts et la vente maker n est pas venue :
-    // on SORT EN CROISANT, rentable ou pas. Le marche bouge de 0,44 cent par
-    // seconde : attendre « encore un peu » est exactement ce qui transforme un
-    // spread de 2 cents en perte de 20.
+    // 🔴 LA COUPE, ET ELLE N EST PLUS DECIDEE ICI — SEULEMENT RATTRAPEE.
+    //
+    // Ce qui n allait pas : cette boucle est la seule chose qui regardait
+    // l heure, et elle `await` une reconciliation signee puis un re-cotage par
+    // cycle (annulation + deux signatures + pose) AVANT d arriver ici. Chacun
+    // est un aller-retour vers la place. Une coupe reglee a 8 000 ms partait
+    // donc quand la boucle voulait bien y arriver — et pas du tout si un de ces
+    // allers-retours restait pendu. C est le « il garde la position ouverte »
+    // du 02/12/2026.
+    //
+    // Desormais `armerCoupe()` pose un minuteur a l instant du remplissage, et
+    // il tire a l heure quoi que fasse la boucle. Ce qui reste ici est un
+    // FILET : l echeance de marche, et le cas ou le minuteur aurait ete perdu.
     const detenues = x.achetees - x.vendues;
     if (detenues > 0 && (tropLong || echue)) {
-      const carnet = carnets.connu(x.jeton);
-      const bid = carnet?.meilleurAchat() ?? null;
-      if (passeur) await passeur.retirer(x.jeton);
-      if (bid === null) {
-        x.etat = 'EXPIRE';
-        emettre('COUPE', `🔴 ${detenues} parts a couper sur ${x.slug.replace('btc-updown-5m-', '')} mais le carnet est illisible — position PORTEE`, { slug: x.slug, parts: detenues });
-      } else {
-        const cout = coutCoupeAllerRetour(enPrix(x.centsAchat), enPrix(bid));
-        const r = passeur ? await passeur.vendre(x.jeton, bid, detenues, false) : null;
-        x.etat = 'COUPE';
-        if (!r || r.ok) {
-          bilan.coupes += 1;
-          bilan.realiseUsdc -= cout * detenues;
-          bilan.fraisUsdc += fraisTakerParPart(enPrix(bid)) * detenues;
-        }
-        emettre('COUPE', `🔴 COUPE ${detenues} parts a ${enPrix(bid)} (achetees ${enPrix(x.centsAchat)}) apres ${depuisRemplissage ?? '?'} ms ${echue && !tropLong ? '[echeance]' : '[delai depasse]'} — ${(cout * 100).toFixed(2)}c/part frais takers compris`, {
-          slug: x.slug,
-          parts: detenues,
-          prixSortie: enPrix(bid),
-          coutCents: Number((cout * 100).toFixed(2)),
-          raison: tropLong ? 'delai' : 'echeance',
-          refus: r?.refus ?? null,
-        });
-      }
-      x.tFin = Date.now();
-      cloreTour(x);
+      await couper(x, echue && !tropLong ? 'echeance' : 'delai');
       continue;
     }
 
@@ -1168,8 +1796,12 @@ async function avancerTours(): Promise<void> {
 
 function cloreTour(x: Tour): void {
   x.fileAchat.fermer();
+  // 🔴 LE MINUTEUR DE COUPE MEURT AVEC LE CYCLE. Oublie, il tirerait sur un
+  // cycle deja clos — et `tours` ne le porterait plus pour l en empecher.
+  desarmerCoupe(x);
   tours.delete(x.slug);
   if (!x.aBlanc) bilan.partsEnVol = Math.max(0, bilan.partsEnVol - x.parts);
+  classerFinDeCycle(x.slug, x.etat === 'BOUCLE', x.perteUsdc);
   toursTermines.push({
     slug: x.slug,
     cote: x.cote,
@@ -1194,6 +1826,22 @@ const toursTermines: Record<string, unknown>[] = [];
 
 /** La boucle : une occasion a prendre, un cycle a faire avancer. */
 async function tour(): Promise<void> {
+  // 🔴 PAS DE RE-ENTREE, et c est une cause directe des ordres en double.
+  // `setInterval` ne connait pas les promesses : il relance ceci toutes les
+  // 250 ms meme si la passe precedente attend encore un aller-retour vers la
+  // place. Deux passes concurrentes voyaient le meme etat et prenaient la meme
+  // decision deux fois. Le verrou par marche (`ouvertures`) ferme le cas des
+  // ordres ; celui-ci ferme tout le reste — coupes, re-cotages, bilan.
+  if (tourEnCours) return;
+  tourEnCours = true;
+  try {
+    await unTour();
+  } finally {
+    tourEnCours = false;
+  }
+}
+
+async function unTour(): Promise<void> {
   verifierJour();
   const t = maintenantPlace();
 
@@ -1225,7 +1873,7 @@ async function tour(): Promise<void> {
     if (c.servieYes > 0 || c.servieNo > 0) {
       if (c.etat !== 'BOITEUX') {
         c.etat = 'BOITEUX';
-        emettre('BOITEUX', `⚠️ une seule jambe servie sur ${c.slug.replace('btc-updown-5m-', '')} (${c.servieYes > 0 ? 'YES' : 'NO'}, ${Math.max(c.servieYes, c.servieNo)} parts)`, { slug: c.slug });
+        emettre('BOITEUX', `⚠️ une seule jambe servie sur ${c.slug.replace('btc-updown-5m-', '')} (${c.servieYes > 0 ? c.etiquettes[0] : c.etiquettes[1]}, ${Math.max(c.servieYes, c.servieNo)} parts)`, { slug: c.slug });
       }
       await traiterBoiteux(c);
       continue;
@@ -1271,7 +1919,12 @@ async function tour(): Promise<void> {
   //
   // ⚠️ La regle porte sur l EXPOSITION, pas sur les cycles ouverts : une
   // cotation posee et non servie n est pas une position et ne bloque rien.
-  if (reglages.mode === 'ALLER_RETOUR') {
+  // 🔴 `SEUIL_TENDANCE` PASSE PAR LA MEME MACHINE que l aller-retour : meme
+  // `Tour`, meme vente immediate, meme coupe dure, meme porte de risque. Seul
+  // le DECLENCHEUR d entree et la cible du re-cotage changent (voir
+  // `ouvrirUnTour` et `recoterSiBesoin`). Une seconde machine a etats aurait
+  // voulu dire deux endroits ou oublier d armer une coupe.
+  if (reglages.mode === 'ALLER_RETOUR' || reglages.mode === 'SEUIL_TENDANCE') {
     await avancerTours();
     if (!bloqueParExposition()) for (const m of marchesSuivis) await tenterTour(m);
   } else {
@@ -1330,6 +1983,44 @@ function bloqueParExposition(): boolean {
 }
 
 // ═══════════════════════════════════════════════════════ le flux de la place
+
+// ═══════════════════════════════════════════════════════════ LA TENDANCE
+//
+// Une fenetre par jeton, nourrie par les echanges du canal `market`. Le calcul
+// vit dans `src/tendance.ts` — pur, donc eprouvable sur des trames
+// enregistrees. Ici on ne fait que brancher et desabonner.
+
+const tendances = new Map<string, Tendance>();
+/** Les desabonnements, pour ne pas empiler deux ecouteurs sur un meme carnet. */
+const ecoutes = new Map<string, () => void>();
+
+function tendanceDe(jeton: string): Tendance {
+  let t = tendances.get(jeton);
+  if (t === undefined) {
+    t = new Tendance(reglages.fenetreTendance);
+    tendances.set(jeton, t);
+  }
+  return t;
+}
+
+/**
+ * Branche l ecoute des echanges d un jeton. Idempotent : un second appel
+ * remplace l ecouteur au lieu d en ajouter un — sinon chaque rafraichissement
+ * de marches doublerait le poids de chaque echange dans la fenetre.
+ */
+function ecouterEchanges(jeton: string): void {
+  const dejaLa = ecoutes.get(jeton);
+  if (dejaLa) dejaLa();
+  const carnet = carnets.pour(jeton);
+  const arreter = carnet.ecouter({
+    echange: (_cents, _taille, cote) => {
+      // 🔴 L ASK EST RELEVE A L INSTANT DE L ECHANGE, pas apres coup : la
+      // derive se mesure entre deux instants ou le marche a vraiment traite.
+      tendanceDe(jeton).echange(cote, carnet.meilleureVente());
+    },
+  });
+  ecoutes.set(jeton, arreter);
+}
 
 function brancher(jetons: string[]): void {
   if (jetons.length === 0) return;
@@ -1434,7 +2125,18 @@ async function rafraichirMarches(): Promise<void> {
   } catch {
     /* deja ferme */
   }
-  brancher(m.flatMap((x) => [x.jetons[0], x.jetons[1]]));
+  const jetons = m.flatMap((x) => [x.jetons[0], x.jetons[1]]);
+  // L ecoute des echanges se (re)branche sur la liste neuve. Les fenetres des
+  // jetons disparus sont jetees : un marche fini n a plus de tendance, et les
+  // garder ferait decider sur des echanges d il y a cinq minutes.
+  for (const [j, arreter] of [...ecoutes]) {
+    if (jetons.includes(j)) continue;
+    arreter();
+    ecoutes.delete(j);
+    tendances.delete(j);
+  }
+  for (const j of jetons) ecouterEchanges(j);
+  brancher(jetons);
 }
 
 // ═══════════════════════════════════════ le canal `user` : nos vrais fills
@@ -1511,22 +2213,67 @@ async function suivreNosOrdres(p: Passeur): Promise<void> {
           // 250 ms a la SEULE etape qui compte — du remplissage de l achat a
           // la cotation de sortie. On agit donc sur la trame elle-meme.
           const cents = Math.round(prix * 100);
+          let attribue = false;
           for (const x of tours.values()) {
-            if (x.aBlanc || x.jeton !== jeton) continue;
-            if (cents === x.centsAchat) {
-              // L ACHAT est servi : la vente pre-signee part tout de suite.
-              if (servie > x.achetees) {
-                x.fileAchat.confirmerRemplissage(servie);
-                emettre('REMPLISSAGE', `ACHAT servi : ${servie}/${x.parts} parts a ${prix}`, { slug: x.slug, servie, prix });
-                void surRemplissageAchat(x, servie);
+            if (x.aBlanc) continue;
+
+            // ═══ L ATTRIBUTION, PAR IDENTIFIANT D ABORD.
+            //
+            // 🔴 Avant, elle se faisait par `(jeton, prix arrondi)`. Un ordre
+            // re-cote servi en retard arrivait au VIEUX prix et n etait donc
+            // attribue a RIEN : on detenait des parts sans vente posee ni coupe
+            // armee. Voir `idAchat` dans le type `Tour`.
+            let role: 'achat' | 'vente' | null = null;
+            let parOu = 'id';
+            if (idOrdre && idOrdre === x.idAchat) role = 'achat';
+            else if (idOrdre && idOrdre === x.idVente) role = 'vente';
+            else if (idOrdre && x.idsAbandonnes.includes(idOrdre)) {
+              // Un ordre que le re-cotage avait abandonne, servi quand meme.
+              role = 'achat';
+              parOu = 'id (ordre abandonne par un re-cotage)';
+            } else if (x.jeton === jeton && x.idAchat === null && cents === x.centsAchat) {
+              role = 'achat';
+              parOu = 'prix (repli)';
+            } else if (x.jeton === jeton && x.idVente === null && cents === x.centsVente) {
+              role = 'vente';
+              parOu = 'prix (repli)';
+            }
+            if (role === null) continue;
+            attribue = true;
+
+            if (role === 'achat') {
+              // Cumul PAR ORDRE : deux ordres d achat peuvent coexister le temps
+              // d un re-cotage, et `sizeMatched` est cumule par ordre. Les
+              // additionner est la seule facon de connaitre ce qu on detient.
+              x.achatsServis.set(idOrdre || `prix:${cents}`, servie);
+              const total = [...x.achatsServis.values()].reduce((s, n) => s + n, 0);
+              if (total > x.achetees) {
+                x.fileAchat.confirmerRemplissage(total);
+                emettre('REMPLISSAGE', `ACHAT servi : ${total}/${x.parts} parts a ${prix} [${parOu}]`, { slug: x.slug, servie: total, prix, parOu, idOrdre });
+                void surRemplissageAchat(x, total);
               }
-            } else if (cents === x.centsVente) {
-              // La VENTE est servie : la boucle se ferme au prochain tour.
-              if (servie > x.vendues) {
-                x.vendues = servie;
-                emettre('REMPLISSAGE', `VENTE servie : ${servie}/${x.parts} parts a ${prix}`, { slug: x.slug, servie, prix });
+            } else {
+              x.ventesServies.set(idOrdre || `prix:${cents}`, servie);
+              const total = [...x.ventesServies.values()].reduce((s, n) => s + n, 0);
+              if (total > x.vendues) {
+                x.vendues = total;
+                emettre('REMPLISSAGE', `VENTE servie : ${total}/${x.parts} parts a ${prix} [${parOu}]`, { slug: x.slug, servie: total, prix, parOu, idOrdre });
               }
             }
+          }
+
+          // 🔴 UN REMPLISSAGE QUE PERSONNE NE RECLAME, SUR UN JETON QU ON SUIT.
+          // C est une position dont le moteur ne sait rien : aucune vente ne
+          // sera posee dessus et aucune coupe ne la soldera. On ne peut pas la
+          // deviner — on la NOMME, fort. Les ensembles ont leur propre boucle
+          // au-dessus, donc on ne crie que si personne n a rien pris.
+          if (!attribue && servie > 0 && carnets.connu(jeton) !== undefined && cycles.size === 0 && tours.size > 0) {
+            emettre('ENNUI', `🔴 remplissage de ${servie} parts a ${prix} sur un jeton suivi, attribue a AUCUN cycle (ordre ${idOrdre || '?'}) — position non surveillee, a verifier a la main`, {
+              jeton,
+              servie,
+              prix,
+              idOrdre,
+            });
           }
           continue;
         }
@@ -1574,11 +2321,27 @@ function vueMarches(): Record<string, unknown>[] {
     const cycle = cycles.get(m.slug);
     const hautDe = (c: CarnetJeton | undefined, achat: boolean) =>
       (c?.haut(3, achat) ?? []).map((n) => ({ prix: enPrix(n.cents), taille: n.taille }));
+    // 🔴 LA TENDANCE DES DEUX COTES, PUBLIEE. En `SEUIL_TENDANCE`, c est ce qui
+    // repond a « pourquoi il n entre pas ? » : la fenetre n est pas pleine, la
+    // pression est sous le seuil, ou l ask n a pas bouge. Sans ca, un mode qui
+    // attend sagement son declencheur est indistinguable d un mode casse.
+    const lireT = (jeton: string | undefined, c: CarnetJeton | undefined) =>
+      jeton === undefined || c === undefined
+        ? null
+        : tendanceDe(jeton).lire(reglages.fenetreTendance, reglages.tendanceMiniPct, c.meilleureVente());
     return {
       slug: m.slug,
       court: m.slug.replace('btc-updown-5m-', ''),
       resteS: m.fin - t,
       margeCents: marge,
+      seuilCents: reglages.mode === 'SEUIL_TENDANCE' ? reglages.prixSeuilCents : null,
+      // Les deux cotes portent le nom que la place leur donne — « Up » / « Down »
+      // — pour que la page et le journal parlent la MEME langue que Polymarket.
+      // `yes`/`no` restent les clefs techniques : les renommer casserait la page.
+      etiquettes: m.etiquettes,
+      question: m.question,
+      tendanceYes: lireT(m.jetons[0], yes),
+      tendanceNo: lireT(m.jetons[1], no),
       yes: {
         achat: yes?.meilleurAchat() === null || yes === undefined ? null : enPrix(yes.meilleurAchat()!),
         vente: yes?.meilleureVente() === null || yes === undefined ? null : enPrix(yes.meilleureVente()!),
@@ -1662,6 +2425,24 @@ function etatComplet(): Record<string, unknown> {
     },
     marches: vueMarches(),
     cyclesEnVol: cycles.size,
+    // 🔴 LE LIVRE DU RISQUE, PUBLIE. Sans ca, un bot qui refuse d ouvrir parce
+    // qu il est au plafond est indistinguable d un bot casse — et c est
+    // exactement ce qui a ete vu. Chaque nombre ici repond a « pourquoi il ne
+    // fait rien ? » ou « combien a-t-il vraiment engage ? ».
+    risque: {
+      expositionUsdc: expositionUsdc(),
+      expositionMaxUsdc: reglages.expositionMaxUsdc,
+      cyclesOuverts: tours.size + cycles.size,
+      cyclesMax: reglages.cyclesMax,
+      perteJourUsdc: Number(perteJourUsdc().toFixed(4)),
+      ouverturesEnVol: [...ouvertures],
+      marchesVerrouilles: [...verrouilles].map(court),
+      pertesParMarche: Object.fromEntries([...pertesMarche].map(([s, v]) => [court(s), Number(v.toFixed(4))])),
+      cyclesPerdantsParMarche: Object.fromEntries([...perdantsMarche].map(([s, v]) => [court(s), v])),
+      pauses: [...pauses]
+        .filter(([, p]) => Date.now() < p.jusqua)
+        .map(([s, p]) => ({ marche: court(s), resteS: Math.ceil((p.jusqua - Date.now()) / 1000) })),
+    },
     // 🔴 Pourquoi le moteur n ouvre rien, le cas echeant. Un bot qui cesse
     // d ouvrir sans expliquer pourquoi a l air casse.
     bloqueParExposition: !reglages.ouvrirSiExpose && partsASolder().parts > 0,
@@ -1692,7 +2473,12 @@ function etatComplet(): Record<string, unknown> {
       // Temps passe EXPOSE : achete et pas encore revendu. C est la fenetre de
       // risque, et elle est bornee par delaiCoupeMs.
       exposeMs: x.tRemplissage === null || x.vendues >= x.achetees ? null : Date.now() - x.tRemplissage,
-      coupeDansMs: x.tRemplissage === null ? null : Math.max(0, reglages.delaiCoupeMs - (Date.now() - x.tRemplissage)),
+      // 🔴 LE CHRONO DE LA COUPE, tel que le MINUTEUR le connait — pas
+      // recalcule depuis le reglage. Les deux divergeraient si le reglage
+      // changeait en cours de cycle, et c est le minuteur qui tire.
+      coupeDansMs: x.coupeA === null ? null : Math.max(0, x.coupeA - Date.now()),
+      coupeArmee: x.minuteurCoupe !== null,
+      montantEngageUsdc: coutUsdc(x.parts, enPrix(x.centsAchat)),
       latence: {
         achatMs: x.latence.achatMs === null ? null : Math.round(x.latence.achatMs),
         signatureVenteMs: x.latence.signatureVenteMs === null ? null : Number(x.latence.signatureVenteMs.toFixed(1)),

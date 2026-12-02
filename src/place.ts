@@ -28,6 +28,20 @@ export type Marche = {
   conditionId: string;
   /** Jeton YES (« Up ») puis jeton NO (« Down »). */
   jetons: [string, string];
+  /**
+   * 🔴 LES NOMS DES DEUX COTES, TELS QUE LA PLACE LES DONNE — `["Up","Down"]`
+   * sur les BTC up/down. Ils ne sont PAS decoratifs.
+   *
+   * Avant, le moteur appelait `jetons[0]` « YES » et `jetons[1]` « NO » en dur,
+   * sur la foi du commentaire ci-dessus. L ordre est bien celui-la (mesure du
+   * 02/12/2026 sur trois marches a venir : `outcomes: ["Up","Down"]` les trois
+   * fois), mais RIEN ne le verifiait. Or c est sur ce mot qu on lit le journal :
+   * si la place inversait l ordre un jour, le bot travaillerait Down en ecrivant
+   * « YES ». La DECISION n en depend pas — on prend le jeton qui monte, quel que
+   * soit son nom — mais la LECTURE si, et un pilote qui lit le mauvais cote
+   * desarme au mauvais moment.
+   */
+  etiquettes: [string, string];
   /** Horodatage unix de la fin du marche. */
   fin: number;
   accepteOrdres: boolean;
@@ -67,10 +81,32 @@ type MarcheGamma = {
   question?: string;
   conditionId?: string;
   clobTokenIds?: string;
+  /** 🔴 `"[\"Up\", \"Down\"]"` — une chaine JSON, dans le MEME ordre que `clobTokenIds`. */
+  outcomes?: string;
   acceptingOrders?: boolean;
   orderPriceMinTickSize?: number;
   orderMinSize?: number;
 };
+
+/**
+ * Les noms des deux cotes. On les prend de la place, et on retombe sur
+ * `Up`/`Down` si le champ manque — en le DISANT, parce qu un repli muet ici
+ * referait exactement le defaut qu on corrige : un nom suppose.
+ */
+function etiquettesDe(brut: string | undefined, slug: string): [string, string] {
+  if (brut !== undefined) {
+    try {
+      const o = JSON.parse(brut);
+      if (Array.isArray(o) && typeof o[0] === 'string' && typeof o[1] === 'string') {
+        return [o[0].trim(), o[1].trim()];
+      }
+    } catch {
+      /* on tombe sur le repli */
+    }
+  }
+  console.log(`${new Date().toISOString()} [place] ⚠️ ${slug} ne publie pas d \`outcomes\` lisible — on nomme les cotes Up/Down par defaut, ce qui PEUT etre faux`);
+  return ['Up', 'Down'];
+}
 
 /** Lit un marche 5 minutes par sa borne de fin. `null` s'il n'existe pas encore. */
 export async function marcheALaBorne(fin: number): Promise<Marche | null> {
@@ -98,6 +134,7 @@ export async function marcheALaBorne(fin: number): Promise<Marche | null> {
     question: m.question ?? slug,
     conditionId: m.conditionId,
     jetons: [jetons[0], jetons[1]],
+    etiquettes: etiquettesDe(m.outcomes, slug),
     fin,
     accepteOrdres: m.acceptingOrders === true,
     tick: m.orderPriceMinTickSize ?? MESURE.tick,

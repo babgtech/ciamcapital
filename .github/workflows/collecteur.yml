@@ -58,6 +58,23 @@ jobs:
           npm ci
           npx tsc --noEmit
 
+      # 🔴 LA PORTE DE RISQUE, ET ELLE BLOQUE LE DEPLOIEMENT. Elle rejoue les
+      # bugs du 02/12/2026 — 5 $ demandes et pres de 20 engages, 4 positions du
+      # meme cote — sur la fonction qui decide d engager de l argent. Un echec
+      # ici veut dire que le bot peut depasser ce qui est configure au panel :
+      # aucune version de ca ne doit arriver sur le VPS.
+      - name: epreuve de la porte de risque
+        run: node sondes/epreuve-risque.mjs
+
+      # 🔴 ET LA TENDANCE, qui REJOUE des trames reelles pour verifier que
+      # `side` est bien la cote du TAKER. Si ce rapport s inversait, le mode
+      # SEUIL_TENDANCE acheterait exactement quand le marche vend.
+      # ⚠️ Le rejeu est SAUTE si aucune trame n est enregistree dans le depot :
+      # la porte reste verte en ne prouvant que la logique de fenetre. C est dit
+      # en clair dans sa sortie.
+      - name: epreuve de la tendance
+        run: node sondes/epreuve-tendance.mjs
+
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io

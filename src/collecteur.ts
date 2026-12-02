@@ -26,6 +26,24 @@ const PORT_SANTE = Number(process.env.PORT_SANTE ?? 8091);
 /** Surchargeable UNIQUEMENT pour eprouver la branche morte de /sante. */
 const FLUX = process.env.WSS_URL ?? WSS;
 const RETENTION_JOURS = Number(process.env.RETENTION_JOURS ?? 14);
+/**
+ * 🔴 Periode d ecriture d un INSTANTANE de carnet complet, par jeton.
+ *
+ * Ce fichier annoncait servir au simulateur de file, et il ne le pouvait PAS :
+ * seuls les deltas `C` et les echanges `E` y etaient ecrits, jamais un
+ * instantane. Un rejeu partait donc d un carnet INCONNU — un niveau qui ne
+ * bouge jamais n apparait jamais dans un delta — et toute profondeur calculee
+ * de la etait fausse sans qu aucune porte puisse le voir. (Trouve le
+ * 02/12/2026 en relisant un fichier reel : 19 887 `C`, 104 `E`, 8 `J`, et
+ * ZERO instantane.)
+ *
+ * ⚠️ Et on ne les ecrit pas tous : le flux en envoie un toutes les 0,2 s par
+ * jeton (mesure), soit ~1,2 ko × 5/s × 8 jetons = 4 Go/jour de brut pour une
+ * matiere que les deltas portent deja. Un toutes les 10 s suffit a S ANCRER ;
+ * les `C` font le reste, et ils sont ABSOLUS (mesure du 02/12/2026 : 418
+ * confrontations, 16 niveaux faux en lecture absolue contre 10 754 en delta).
+ */
+const INSTANTANE_S = Number(process.env.INSTANTANE_S ?? 10);
 const RACINE = new URL(`${process.env.DOSSIER_DONNEES ?? '../donnees'}/`, import.meta.url);
 const DOSSIER_AGREGAT = new URL('agregat/', RACINE);
 const DOSSIER_TRAMES = new URL('trames/', RACINE);
@@ -84,6 +102,12 @@ let fluxBrut: { gz: Gzip; fichier: WriteStream; heure: string } | null = null;
 /** Index des jetons dans le fichier courant : le fichier se declare lui-meme. */
 let indexJetons = new Map<string, number>();
 let prochainIndex = 0;
+/**
+ * Quand on a ecrit le dernier instantane de chaque jeton. Remise a zero a
+ * l ouverture d un fichier : chaque fichier doit porter sa propre ancre, sinon
+ * il n est pas rejouable seul — ce qui est toute la raison de l index `J`.
+ */
+let dernierInstantane = new Map<string, number>();
 
 const heureCourante = (): string => new Date().toISOString().slice(0, 13).replace(/:/g, '-');
 
@@ -94,15 +118,26 @@ async function ouvrirFluxSiBesoin(): Promise<void> {
     fluxBrut.gz.end();
     fluxBrut = null;
   }
-  // Nouveau fichier, donc nouvel index : chaque fichier se rejoue seul.
+  // Nouveau fichier, donc nouvel index ET nouvelle ancre : chaque fichier se
+  // rejoue seul. Sans la remise a zero des instantanes, le premier quart
+  // d heure d un fichier n aurait aucune ancre et ne serait pas rejouable.
   indexJetons = new Map();
   prochainIndex = 0;
+  dernierInstantane = new Map();
   const u = new URL(`${h}.jsonl.gz`, DOSSIER_TRAMES);
   const fichier = createWriteStream(chemin(u), { flags: 'a' });
   const gz = createGzip();
   gz.pipe(fichier);
   fluxBrut = { gz, fichier, heure: h };
-  ecrireTrame({ schema: 'ciam/1', note: 'J=jeton declare, C=changement de carnet, E=echange', t: Date.now() });
+  // 🔴 `ciam/2` : le schema a CHANGE (le genre `B` apparait). Un rejeu ecrit
+  // pour `ciam/1` doit pouvoir refuser un fichier qu il ne sait pas lire, au
+  // lieu d ignorer les ancres et de rendre des profondeurs fausses.
+  ecrireTrame({
+    schema: 'ciam/2',
+    note: 'J=jeton declare, B=instantane de carnet (ancre), C=changement de carnet (taille TOTALE du niveau), E=echange',
+    instantaneS: INSTANTANE_S,
+    t: Date.now(),
+  });
 }
 
 function ecrireTrame(o: unknown): void {
@@ -283,6 +318,35 @@ function traiterTrame(brut: string): void {
         vente: vente?.prix ?? actuel.vente,
         tailleAchat: achat?.taille ?? actuel.tailleAchat,
       });
+
+      // 🔴 L ANCRE DU REJEU. On ecrit le carnet COMPLET, pas son haut : c est
+      // la seule ligne qui permette a un rejeu de connaitre les niveaux qui ne
+      // bougent pas. Au plus un toutes les INSTANTANE_S secondes par jeton
+      // (le flux en envoie 5 par seconde).
+      const maintenant = Date.now();
+      const vu = dernierInstantane.get(jetonId) ?? 0;
+      if (maintenant - vu >= INSTANTANE_S * 1_000) {
+        dernierInstantane.set(jetonId, maintenant);
+        // Compacte : [prix, taille] au lieu de {"price":…,"size":…} — trois
+        // fois moins d octets pour la meme matiere, sur 99 niveaux.
+        const plat = (brut2: unknown): [number, number][] => {
+          if (!Array.isArray(brut2)) return [];
+          const sortie: [number, number][] = [];
+          for (const n of brut2) {
+            if (typeof n !== 'object' || n === null) continue;
+            const p = Number((n as Record<string, unknown>)['price']);
+            const s = Number((n as Record<string, unknown>)['size']);
+            if (Number.isFinite(p) && Number.isFinite(s) && s > 0) sortie.push([p, s]);
+          }
+          return sortie;
+        };
+        ecrireTrame({
+          B: indexDe(jetonId, jetonsSuivis.get(jetonId)),
+          t: Number(o['timestamp'] ?? maintenant),
+          a: plat(o['bids']),
+          v: plat(o['asks']),
+        });
+      }
     }
   }
 }

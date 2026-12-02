@@ -174,10 +174,43 @@ jobs:
           fi
           # Le mot de passe est genere A LA MAIN une seule fois sur le VPS :
           # la CI ne doit jamais fabriquer ni connaitre un secret d acces.
+          #
+          # 🔴 MAIS SES DROITS, SI — et cette asymetrie a tue la page le
+          # 02/12/2026. `include ciam-jeton.conf` est lu par le MAITRE, qui
+          # est root ; `auth_basic_user_file` est ouvert par le WORKER, a
+          # CHAQUE requete. Un `chmod 600 root:root` sur le htpasswd donne
+          # donc [crit] open() failed (13: Permission denied) et nginx rend
+          # 500 — ni 403 ni 401, contrairement a ce que disait cet avis.
           if [ ! -f /etc/nginx/ciam.htpasswd ]; then
-            echo "::warning::/etc/nginx/ciam.htpasswd absent — la page repondra 403 jusqu a sa creation"
+            echo "::warning::/etc/nginx/ciam.htpasswd absent — la page rendra 500 (et non 403) jusqu a ce qu un mot de passe y soit pose A LA MAIN"
+          else
+            worker=$(awk '$1=="user"{gsub(/;/,"",$2); print $2}' /etc/nginx/nginx.conf | head -1)
+            worker=${worker:-www-data}
+            avant=$(stat -c '%U:%G %a' /etc/nginx/ciam.htpasswd)
+            chown "root:$worker" /etc/nginx/ciam.htpasswd
+            chmod 640 /etc/nginx/ciam.htpasswd
+            apres=$(stat -c '%U:%G %a' /etc/nginx/ciam.htpasswd)
+            [ "$avant" = "$apres" ] || echo "::warning::droits du htpasswd repares : $avant -> $apres (le worker $worker ne pouvait pas le lire)"
           fi
           nginx -s reload
+
+          # 🔴 LA PORTE QUI MANQUAIT. Avec de FAUX identifiants, nginx ouvre
+          # vraiment le htpasswd pour y chercher l utilisateur, puis rend
+          # 401. Un 500 ici veut donc dire « illisible » — et savoir ca ne
+          # demande AUCUN mot de passe.
+          #
+          # ⚠️ C est exactement ce que la sonde non authentifiee ne pouvait
+          # pas voir : SANS en-tete Authorization, nginx rend 401 sans jamais
+          # ouvrir le fichier. Elle etait verte sur une page morte.
+          if [ -f /etc/nginx/ciam.htpasswd ]; then
+            code=$(curl -s -o /dev/null -w '%{http_code}' -u x:y http://127.0.0.1:8088/etat.json)
+            echo "/etat.json avec de faux identifiants -> $code"
+            if [ "$code" != "401" ]; then
+              echo "::error::le 8088 rend $code avec de faux identifiants — il devrait rendre 401 ; le htpasswd est-il lisible par le worker ?"
+              tail -5 /var/log/nginx/ciam-error.log 2>/dev/null || true
+              exit 1
+            fi
+          fi
           echo "vhost pose et nginx recharge"
 
       # 🔴 LE VHOST DE L API EST CONDITIONNE AU CERTIFICAT, et ce n est pas de
@@ -223,6 +256,13 @@ jobs:
         run: |
           cp docker-compose.yml "${{ env.CIBLE }}/docker-compose.yml"
           cp web/index.html "${{ env.CIBLE }}/web/index.html"
+          # 🔴 config.js AUSSI, et son absence ne se VOIT PAS : la page
+          # retombe sur un defaut code en dur identique a ce fichier
+          # (`{ api: '', chemin: 'etat.json', jetonRequis: false }`). Elle
+          # marche donc par coincidence, et casserait le jour ou ce defaut
+          # ou le relais change. Depuis 008 ce fichier existe au depot ; la
+          # CI ne le copiait pas.
+          cp web/config.js "${{ env.CIBLE }}/web/config.js"
           chown -R 1000:1000 "${{ env.CIBLE }}/web"
           # Compose lit `.env` pour la SUBSTITUTION de variables : y ecrire le
           # digest fait qu un `docker compose up -d` lance a la main sur le VPS

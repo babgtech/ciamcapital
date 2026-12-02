@@ -145,6 +145,19 @@ dans `etat.json`**, et que le fichier a moins de 90 s.
 nginx du VPS sert la production de BOLO — le workflow pose le vhost, lance `nginx -t`, et ne
 recharge **que** si le test est vert, sinon il restaure le fichier précédent et échoue.
 
+🔴 **Le `htpasswd` doit être lisible par le WORKER nginx, et cette asymétrie a tué la page le
+2 décembre 2026.** `include /etc/nginx/ciam-jeton.conf` est lu par le **maître**, qui est root :
+un `0640 root:root` lui va très bien. `auth_basic_user_file`, lui, est ouvert par le **worker**
+(`www-data`) à **chaque requête** — le même mode y donne
+`[crit] open() … failed (13: Permission denied)` et nginx rend **500**, ni 403 ni 401. Remède :
+`chown root:www-data /etc/nginx/ciam.htpasswd && chmod 640` ; aucun reload n'est nécessaire.
+
+⚠️ **Et le symptôme se cache.** **Sans** identifiants, nginx rend 401 **sans jamais ouvrir le
+fichier** : une sonde non authentifiée est donc verte sur une page morte. La porte honnête est
+`curl -u x:y /etat.json` — avec de **faux** identifiants nginx ouvre vraiment le fichier, donc
+un **500** y signifie « illisible », et le savoir ne demande aucun mot de passe. La CI pose
+cette porte, et répare les droits à chaque déploiement.
+
 ⚠️ En HTTP le mot de passe voyage en clair, et il n'y a **aucun pare-feu** sur cette machine.
 C'est provisoire, et la suite n'est **plus** « basculer en 443 avec Let's Encrypt » : voir les
 deux sections ci-dessous.

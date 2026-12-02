@@ -1166,7 +1166,8 @@ function peindre(e) {
     + ' · état daté de ' + String(e.horodatage || '').slice(11, 19)
     + (e.reconciliation
         ? ' · ' + nb(e.reconciliation.tours, 0) + ' réconciliation(s), '
-          + nb(e.reconciliation.ordresDisparus, 0) + ' ordre(s) disparu(s) et reposé(s)'
+          + nb(e.reconciliation.ordresDisparus, 0) + ' disparu(s) et reposé(s), '
+          + nb(e.reconciliation.orphelins, 0) + ' orphelin(s)'
         : '');
 
   const ennuis = [];
@@ -1176,6 +1177,12 @@ function peindre(e) {
     ennuis.push({
       titre: 'Le flux de la place est muet',
       detail: 'Le moteur ne reçoit plus de trames. Il ne peut rien décider : les carnets ne sont plus exploitables, et il refuse de poster dessus.',
+    });
+  }
+  if (e.reconciliation && Number(e.reconciliation.orphelins) > 0) {
+    ennuis.push({
+      titre: e.reconciliation.orphelins + ' ordre(s) ouvert(s) que le moteur ne reconnaît pas',
+      detail: 'Ce sont des cotations VIVANTES sur le compte réel que personne ne surveille : si elles sont servies, la position n’aura aucune coupe. Elles viennent d’une exception à l’envoi, d’un redémarrage, ou d’un ordre posé à la main. Le journal les liste avec leur prix — à annuler à la main si elles ne sont pas voulues.',
     });
   }
   if (e.passeurPresent === false) {

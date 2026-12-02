@@ -94,6 +94,35 @@ const prixDe = (cents: number): number => Number((cents / 100).toFixed(2));
  */
 const fermerClient = (c: Client): void => (c as unknown as { close?: () => void }).close?.();
 
+/**
+ * Décrit une erreur SANS en perdre la cause.
+ *
+ * 🔴 `e.message` seul ne suffit pas, et ça a coûté un journal illisible le
+ * 02/12/2026 : le moteur publiait « exception / exception » et la vraie raison
+ * n existait nulle part. Les erreurs du SDK portent leur nom de classe
+ * (`RequestRejectedError`, `RateLimitError`, `TransportError`…), parfois un
+ * `code`, un `status`, un corps de réponse, et une `cause` imbriquée — et
+ * c est là que se trouve ce qui s est réellement passé.
+ *
+ * Un message d erreur qui ne nomme pas sa cause fait chercher pendant une
+ * heure ce qu une ligne aurait dit.
+ */
+export function decrireErreur(e: unknown): string {
+  if (!(e instanceof Error)) return String(e);
+  const bouts: string[] = [`${e.name}: ${e.message}`];
+  const o = e as unknown as Record<string, unknown>;
+  for (const clef of ['code', 'status', 'statusCode', 'errorCode', 'detail', 'body', 'response']) {
+    const v = o[clef];
+    if (v === undefined || v === null) continue;
+    const texte = typeof v === 'object' ? JSON.stringify(v) : String(v);
+    if (texte && texte !== '{}' && texte !== '[object Object]') bouts.push(`${clef}=${texte.slice(0, 300)}`);
+  }
+  // La `cause` porte souvent la vraie erreur réseau ou la réponse du serveur.
+  if (o['cause'] instanceof Error) bouts.push(`cause=${decrireErreur(o['cause'])}`);
+  else if (o['cause'] !== undefined && o['cause'] !== null) bouts.push(`cause=${String(o['cause']).slice(0, 300)}`);
+  return bouts.join(' | ');
+}
+
 export class Passeur {
   private client: Client;
   /**
@@ -260,10 +289,44 @@ export class Passeur {
       const [sYes, sNo] = await Promise.all([signer(yes), signer(no)]);
       reponses = await this.client.postOrders([sYes, sNo]);
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = decrireErreur(e);
       this.compte.refusees += 2;
       L(`🔴 la pose a leve : ${msg}`);
-      const echec = (j: Jambe): Pose => ({ jambe: j, ok: false, statut: null, ordreId: null, refus: 'exception', message: msg });
+
+      // 🔴 UNE EXCEPTION A L ENVOI EST LE SEUL MOMENT OU ON NE SAIT PAS SON
+      // PROPRE ETAT. `postOrders` peut lever APRES que la place ait accepte —
+      // coupure reseau sur la reponse, reponse illisible, delai depasse. Les
+      // ordres seraient alors VIVANTS au carnet, et le moteur, croyant avoir
+      // echoue, ne les suivrait ni ne les annulerait JAMAIS. Des cotations
+      // orphelines sur un compte reel, sans personne pour les surveiller.
+      //
+      // On va donc DEMANDER a la place ce qu elle a, au lieu de le supposer.
+      let orphelins = 0;
+      try {
+        const ouverts = await this.ordresOuverts();
+        const nos = new Set([`${yes.jeton}@${yes.cents}`, `${no.jeton}@${no.cents}`]);
+        const trouves = ouverts.filter((o) => nos.has(`${o.jeton}@${o.cents}`));
+        orphelins = trouves.length;
+        if (orphelins > 0) {
+          L(`🔴🔴 ${orphelins} ordre(s) ORPHELIN(S) : la pose a leve mais la place les a ACCEPTES. Annulation.`);
+          this.aPoste = true;
+          for (const jeton of new Set(trouves.map((o) => o.jeton))) {
+            const r = await this.client.cancelMarketOrders({ assetId: jeton });
+            this.compte.annulees += r.canceled.length;
+          }
+        }
+      } catch (e2) {
+        // On n a pas pu verifier : c est pire que l exception initiale, et il
+        // faut que ca se voie.
+        L(`🔴🔴 et la VERIFICATION a leve aussi (${decrireErreur(e2)}) — on ne sait pas si des ordres sont vivants.`);
+        orphelins = -1;
+      }
+
+      const detail =
+        orphelins > 0 ? `${msg} — ${orphelins} ordre(s) etaient partis quand meme, annules`
+        : orphelins < 0 ? `${msg} — ETAT INCONNU : impossible de verifier si des ordres sont vivants`
+        : `${msg} — verifie : aucun ordre n est parti`;
+      const echec = (j: Jambe): Pose => ({ jambe: j, ok: false, statut: null, ordreId: null, refus: 'exception', message: detail });
       return { aBlanc: false, poses: [echec(yes), echec(no)], completes: false, boiteuse: false, rattrapage: null, dureeMs: performance.now() - t0 };
     }
 
@@ -361,7 +424,7 @@ export class Passeur {
         message: !ok && typeof o['message'] === 'string' ? o['message'] : null,
       };
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = decrireErreur(e);
       this.compte.refusees += 1;
       L(`🔴 la prise a leve : ${msg}`);
       return { jambe, ok: false, statut: null, ordreId: null, refus: 'exception', message: msg };
@@ -405,7 +468,7 @@ export class Passeur {
       );
       return this.lireUneReponse(r, jambe, maker ? 'VENTE maker' : 'VENTE en croisant');
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = decrireErreur(e);
       this.compte.refusees += 1;
       L(`🔴 la vente a leve : ${msg}`);
       return { jambe, ok: false, statut: null, ordreId: null, refus: 'exception', message: msg };
@@ -439,7 +502,7 @@ export class Passeur {
       });
       return { ordre, dureeMs: performance.now() - t0 };
     } catch (e) {
-      return { ordre: null, dureeMs: performance.now() - t0, ennui: e instanceof Error ? e.message : String(e) };
+      return { ordre: null, dureeMs: performance.now() - t0, ennui: decrireErreur(e) };
     }
   }
 
@@ -463,7 +526,7 @@ export class Passeur {
       const pose = this.lireUneReponse(r, jambe, quoi);
       return { ...pose, dureeMs: performance.now() - t0 };
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = decrireErreur(e);
       this.compte.refusees += 1;
       L(`🔴 l envoi de l ordre pre-signe a leve : ${msg}`);
       return { jambe, ok: false, statut: null, ordreId: null, refus: 'exception', message: msg, dureeMs: performance.now() - t0 };
@@ -516,7 +579,7 @@ export class Passeur {
       this.compte.annulees += annules;
       return { annules, refuses, dureeMs: performance.now() - t0, ennui: null };
     } catch (e) {
-      return { annules: 0, refuses: 0, dureeMs: performance.now() - t0, ennui: e instanceof Error ? e.message : String(e) };
+      return { annules: 0, refuses: 0, dureeMs: performance.now() - t0, ennui: decrireErreur(e) };
     }
   }
 
@@ -541,7 +604,7 @@ export class Passeur {
       L(`tout retire : ${r.canceled.length} ordre(s)`);
       return { annules: r.canceled.length, ennui: null };
     } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
+      const msg = decrireErreur(e);
       L(`🔴 retrait total en echec : ${msg}`);
       return { annules: 0, ennui: msg };
     }

@@ -362,10 +362,16 @@ async function tenterOuvrir(m: Marche): Promise<void> {
   if (resultat && !resultat.completes) {
     suiviYes.fermer();
     suiviNo.fermer();
+    // 🔴 LE MESSAGE, PAS SEULEMENT LE CODE. La premiere version ne publiait que
+    // `refus`, donc « exception / exception » : un journal qui dit qu il y a un
+    // probleme sans dire lequel. La cause existait, dans les logs du conteneur
+    // uniquement. Signale par Raoul le 02/12/2026.
     const refus = resultat.poses.map((p) => p.refus ?? p.statut ?? '?').join(' / ');
-    emettre('POSE', `REFUSEE sur ${m.slug.replace('btc-updown-5m-', '')} : ${refus}${resultat.rattrapage ? ` — ${resultat.rattrapage}` : ''}`, {
+    const causes = [...new Set(resultat.poses.map((p) => p.message).filter(Boolean))].join(' ; ');
+    emettre('POSE', `REFUSEE sur ${m.slug.replace('btc-updown-5m-', '')} : ${refus}${causes ? ` — ${causes}` : ''}${resultat.rattrapage ? ` — ${resultat.rattrapage}` : ''}`, {
       slug: m.slug,
       refus,
+      causes: causes || null,
       boiteuse: resultat.boiteuse,
       rattrapage: resultat.rattrapage,
       dureeMs: Math.round(resultat.dureeMs),
@@ -928,6 +934,9 @@ let derniereReconciliation = 0;
 const PERIODE_RECONCILIATION_MS = Number(process.env.PERIODE_RECONCILIATION_MS ?? 5_000);
 let reconciliations = 0;
 let ordresDisparus = 0;
+/** Ordres ouverts que le moteur ne reconnait pas. Voir la fin de `reconcilier`. */
+let nbOrphelins = 0;
+let dernierNbOrphelins = 0;
 
 async function reconcilier(): Promise<void> {
   if (!passeur || !peutAgir()) return;
@@ -979,6 +988,37 @@ async function reconcilier(): Promise<void> {
       x.couvertes = x.vendues;
     }
   }
+
+  // 🔴 L INVERSE, ET C EST LE PLUS DANGEREUX : des ordres que la PLACE a, mais
+  // que le moteur ne reconnait pas.
+  //
+  // D ou ils viennent : une exception a l envoi APRES acceptation (le moteur
+  // croit avoir echoue), un redemarrage, un ordre pose a la main. Ce sont des
+  // cotations VIVANTES sur un compte reel que personne ne surveille : si elles
+  // sont servies, on se retrouve avec une position dont le moteur ne sait rien
+  // et qu aucune coupe ne soldera.
+  //
+  // On ne les annule PAS d office : ce compte pourrait porter autre chose que
+  // nos cycles. On les NOMME, fort, et la decision reste humaine.
+  const attendus = new Set<string>();
+  for (const x of tours.values()) {
+    attendus.add(`${x.jeton}@${x.centsAchat}`);
+    attendus.add(`${x.jeton}@${x.centsVente}`);
+  }
+  for (const c of cycles.values()) {
+    attendus.add(`${c.jetonYes}@${c.centsYes}`);
+    attendus.add(`${c.jetonNo}@${c.centsNo}`);
+  }
+  const orphelins = ouverts.filter((o) => !attendus.has(`${o.jeton}@${o.cents}`));
+  nbOrphelins = orphelins.length;
+  // On ne crie qu au CHANGEMENT, pas toutes les 5 secondes.
+  if (orphelins.length > 0 && orphelins.length !== dernierNbOrphelins) {
+    emettre('ENNUI', `🔴 ${orphelins.length} ordre(s) OUVERT(S) que le moteur ne reconnait pas : ${orphelins.slice(0, 4).map((o) => `${o.taille}@${enPrix(o.cents)} (servi ${o.servie})`).join(', ')}${orphelins.length > 4 ? '…' : ''}. Cotations vivantes que personne ne surveille — a annuler a la main si elles ne sont pas voulues.`, {
+      nombre: orphelins.length,
+      ordres: orphelins.slice(0, 10).map((o) => ({ id: o.id, prix: enPrix(o.cents), taille: o.taille, servie: o.servie, statut: o.statut })),
+    });
+  }
+  dernierNbOrphelins = orphelins.length;
 }
 
 async function avancerTours(): Promise<void> {
@@ -1466,7 +1506,7 @@ function etatComplet(): Record<string, unknown> {
     flux: { trames, silenceMs, reconnexions, carnets: carnets.taille, vivant: silenceMs !== null && silenceMs < 10_000 },
     // 🔴 Ce que le bot a VERIFIE, et ce qu il a trouve manquant. Un compteur
     // d ordres disparus qui monte dit que la place laisse tomber nos cotations.
-    reconciliation: { tours: reconciliations, ordresDisparus, periodeMs: PERIODE_RECONCILIATION_MS },
+    reconciliation: { tours: reconciliations, ordresDisparus, orphelins: nbOrphelins, periodeMs: PERIODE_RECONCILIATION_MS },
     // 🔴 LA CAISSE, A COTE DU BILAN ET JAMAIS FONDUE DEDANS. Le bilan dit ce
     // qu on CROYAIT faire (prix vises) ; la caisse dit ce qui est reellement
     // entre et sorti. Quand les deux divergent, c est la caisse qui a raison,

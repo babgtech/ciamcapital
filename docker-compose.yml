@@ -108,3 +108,67 @@ services:
       - path: ./secrets.env
         required: false
     command: ["node", "sondes/verifier-compte.mjs"]
+
+  # ═══════════════════════════════════════════════════════════════════════════
+  # LA SORTIE VERS CLOUDFLARE — et AUCUN port ouvert
+  #
+  # Remplace la promesse du commentaire de l API (« Derriere Cloudflare plus
+  # tard »). Le conteneur n ECOUTE rien : il ouvre une connexion SORTANTE vers
+  # Cloudflare, qui lui renvoie le trafic du hostname public. L IP du VPS reste
+  # donc invisible, et il n y a pas un seul port de plus a exposer.
+  #
+  # 🔴 `network_mode: host`, ET C EST LE POINT DE TOUT LE MONTAGE. Le README le
+  #    dit : « il n y a AUCUN pare-feu sur cette machine ». La parade naturelle
+  #    serait `ufw`, mais l activer sur le VPS qui porte la PRODUCTION DE BOLO
+  #    sans `ufw allow 22` coupe le SSH de la machine — on ne prend pas ce
+  #    risque pour un tableau de bord. En reseau hote, cloudflared atteint
+  #    `127.0.0.1:8088` : le vhost peut donc repasser en `listen 127.0.0.1:8088`
+  #    et devenir injoignable depuis Internet SANS toucher au reseau.
+  #
+  # ⚠️ EN RESEAU HOTE, `ports:` NE S APPLIQUE PAS — et on n en veut aucun.
+  #   Le conteneur ne doit RIEN publier : il n a pas de service a offrir.
+  #
+  # 🔴 LA ROUTE PUBLIQUE N EST PAS ICI, ELLE EST DANS LE DASHBOARD. Ce tunnel
+  #    est « remotely-managed » : le hostname (`ciam.ciamcapital.org`) et sa
+  #    cible (`http://127.0.0.1:8088`) se declarent dans Zero Trust → Networks
+  #    → Tunnels. Les ecrire aussi dans un fichier local donnerait DEUX sources
+  #    de verite pour la meme route, et la divergence se lirait en 502.
+  #
+  # 🔴 ET C EST `Access` QUI GARDE LA PORTE, pas `auth_basic`. La page montre le
+  #    solde, les positions et la strategie : « la publier serait donner le
+  #    livre a qui trouve l URL ». Access demande un code a usage unique par
+  #    e-mail AVANT que la requete n atteigne le VPS — donc le mot de passe qui
+  #    « voyage en CLAIR » (reserve du vhost et du README) disparait.
+  tunnel:
+    # ⚠️ A EPINGLER PAR DIGEST, comme l image du collecteur — ce depot ne
+    #   deploie pas un `latest` qui bouge sous les pieds. Relever le digest sur
+    #   le VPS apres le premier tir :
+    #     docker image inspect --format '{{index .RepoDigests 0}}' cloudflare/cloudflared:latest
+    #   puis poser IMAGE_TUNNEL=cloudflare/cloudflared@sha256:… dans le `.env`.
+    image: ${IMAGE_TUNNEL:-cloudflare/cloudflared:latest}
+    container_name: ciam-tunnel
+    restart: unless-stopped
+    network_mode: host
+    env_file:
+      # 🔴 LE JETON DU TUNNEL EST UN SECRET, au meme titre que la cle maitresse :
+      #    il autorise a se presenter comme CE tunnel. Il vit donc dans
+      #    `secrets.env` (0600, uid 1000, hors depot, hors image) et JAMAIS dans
+      #    le `.env`, que la CI reecrit a chaque deploiement.
+      #
+      #    La ligne a y ajouter, sur le VPS uniquement :
+      #      TUNNEL_TOKEN=eyJhIjoi…
+      - path: ./secrets.env
+        required: false
+    # `run` sans argument utilise TUNNEL_TOKEN. `--no-autoupdate` parce qu une
+    # image qui se met a jour toute seule contredit l epinglage par digest.
+    command: ["tunnel", "--no-autoupdate", "run"]
+    # ⚠️ AUCUN healthcheck : l image ne porte ni shell ni client HTTP, donc
+    #   toute commande de test echouerait et ferait passer un tunnel SAIN pour
+    #   malade. L etat se lit dans le dashboard (« Healthy ») et par
+    #   `sondes/sonde-exposition.mjs`, qui mesure ce qui compte vraiment : que
+    #   la page reponde PAR le tunnel et plus par l IP.
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

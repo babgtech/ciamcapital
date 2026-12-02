@@ -16,6 +16,13 @@ on:
       - 'Dockerfile'
       - '.dockerignore'
       - 'docker-compose.yml'
+      # 🔴 AJOUTES LE 1er DECEMBRE 2026, ET LEUR ABSENCE ETAIT UN DEFAUT. Ce
+      # workflow POSE le vhost (`deploiement/nginx-*.conf`) et COPIE la page
+      # (`web/index.html`) — mais ne se declenchait sur ni l un ni l autre.
+      # Modifier le vhost ou la page ne deployait donc RIEN, et le symptome est
+      # le pire possible : un `git push` vert, et la machine inchangee.
+      - 'deploiement/**'
+      - 'web/**'
       - '.github/workflows/**'
   workflow_dispatch:
 
@@ -172,6 +179,45 @@ jobs:
           fi
           nginx -s reload
           echo "vhost pose et nginx recharge"
+
+      # 🔴 LE VHOST DE L API EST CONDITIONNE AU CERTIFICAT, et ce n est pas de
+      # la prudence decorative : un `ssl_certificate` qui pointe un fichier
+      # ABSENT fait echouer `nginx -t`. Le poser sans le certificat ferait donc
+      # un retour arriere a CHAQUE deploiement, et le rouge tomberait sur le
+      # collecteur, qui n y est pour rien.
+      #
+      # ⚠️ Le certificat ORIGIN Cloudflare se pose A LA MAIN, une seule fois
+      #   (voir l en-tete de deploiement/nginx-api-ciam.conf). La CI ne doit
+      #   jamais fabriquer ni connaitre une cle privee — meme regle que le
+      #   `htpasswd` juste au-dessus.
+      - name: poser le vhost de l API (seulement si le certificat Origin est la)
+        run: |
+          cert=/etc/ssl/cloudflare/ciamcapital.org.pem
+          cle=/etc/ssl/cloudflare/ciamcapital.org.key
+          cible=/etc/nginx/sites-available/ciamcapital-api
+          lien=/etc/nginx/sites-enabled/ciamcapital-api
+          sauve=/tmp/ciam-api-vhost-precedent
+          if [ ! -f "$cert" ] || [ ! -f "$cle" ]; then
+            echo "::warning::certificat Origin absent ($cert) — vhost api.ciamcapital.org NON pose, le front ne pourra pas appeler l API"
+            # S il avait ete pose puis que le certificat a disparu, on le retire
+            # au lieu de laisser nginx refuser de recharger a la prochaine fois.
+            if [ -L "$lien" ]; then
+              rm -f "$lien"
+              if nginx -t; then nginx -s reload; echo "vhost API retire"; else echo "::error::nginx -t refuse apres retrait du vhost API"; exit 1; fi
+            fi
+            exit 0
+          fi
+          [ -f "$cible" ] && cp "$cible" "$sauve" || rm -f "$sauve"
+          cp deploiement/nginx-api-ciam.conf "$cible"
+          ln -sfn "$cible" "$lien"
+          if ! nginx -t; then
+            echo "::error::nginx -t a REFUSE le vhost de l API — retour arriere, BOLO intact"
+            if [ -f "$sauve" ]; then cp "$sauve" "$cible"; else rm -f "$cible" "$lien"; fi
+            nginx -t
+            exit 1
+          fi
+          nginx -s reload
+          echo "vhost api.ciamcapital.org pose et nginx recharge"
 
       - name: deployer
         run: |

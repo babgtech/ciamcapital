@@ -146,8 +146,122 @@ nginx du VPS sert la production de BOLO — le workflow pose le vhost, lance `ng
 recharge **que** si le test est vert, sinon il restaure le fichier précédent et échoue.
 
 ⚠️ En HTTP le mot de passe voyage en clair, et il n'y a **aucun pare-feu** sur cette machine.
-C'est provisoire : le jour où `ciamcapital.org` existe, basculer le vhost en 443 avec
-Let's Encrypt et faire tourner le mot de passe.
+C'est provisoire, et la suite n'est **plus** « basculer en 443 avec Let's Encrypt » : voir les
+deux sections ci-dessous.
+
+## L'API publique : `api.ciamcapital.org`, derrière Cloudflare
+
+C'est **la voie retenue** (1er décembre 2026, « connectons le nom de domaine d'abord pour les
+api comme on a fait avec bolo »). Le repère visuel du 8088 reste privé ; ce hostname-ci sert
+**l'API** (`src/api.ts`, 8090), pour que la page hébergée chez Hostinger puisse l'appeler.
+
+**Mesuré le 2 décembre 2026** :
+
+| mesure | résultat |
+|---|---|
+| NS de `ciamcapital.org` | `liz` / `randall.ns.cloudflare.com` — la zone est passée |
+| `api.ciamcapital.org` | résout vers Cloudflare, `CF-RAY` présent ⇒ **nuage orange** |
+| `GET /v1/sante` | **526** — Cloudflare atteint l'origine, mais refuse son certificat |
+| `openssl s_client -servername api.ciamcapital.org` sur `187.124.169.251:443` | `CN=api.bolomarket.app` (Let's Encrypt, expire le 11 janvier 2027) |
+
+🔴 **Le 526 est donc attendu, et il nomme sa propre cause** : le vhost dédié n'est pas encore
+posé, donc le 443 du VPS répond avec le certificat du **vhost par défaut, celui de BOLO**, et
+`Full (strict)` refuse un nom qui ne correspond pas. Ce n'est ni le DNS, ni le mode TLS.
+
+🔴 **Full (strict) + certificat Origin, et surtout pas le `Flexible` de BOLO.** Le `Flexible`
+d'`api.bolomarket.app` est une **contrainte** de son ALB AWS qui n'écoute qu'en HTTP:80, pas un
+choix. Ici l'origine est à nous : en Flexible, le jeton `Bearer` à l'aller et le solde au retour
+repasseraient **en clair** entre Cloudflare et le VPS. Les raisons de préférer un certificat
+Origin à Let's Encrypt, et le détail du vhost, sont dans l'en-tête de
+`deploiement/nginx-api-ciam.conf`.
+
+### L'ordre des gestes
+
+1. **Le certificat Origin se pose à la main, en root, AVANT le premier push** —
+   `/etc/ssl/cloudflare/ciamcapital.org.{pem,key}`, `chmod 600`. 🔴 La CI ne doit **jamais**
+   connaître une clé privée (même règle que le `htpasswd` du 8088).
+2. `git push origin master`. Le workflow pose alors le vhost **seulement si ces deux fichiers
+   existent** — sinon il rend un `::warning::` et ne touche à rien. ⚠ C'est délibéré : un
+   `ssl_certificate` qui pointe un fichier absent fait échouer `nginx -t`, donc un retour
+   arrière à **chaque** déploiement, et le rouge tomberait sur le collecteur.
+3. `node sondes/sonde-api-publique.mjs` doit être vert sur ses quatre points : chemin réseau,
+   `cf-ray` présent, **401 sans jeton**, et `Access-Control-Allow-Origin` **pas en double**.
+   Ligne de base du 2 décembre 2026 : **3 échecs** (526, et aucun en-tête CORS).
+4. **Puis le front** : `node outils/construire-dist.mjs https://api.ciamcapital.org`, et
+   téléverser `dist/` dans `public_html/prediction/polymarket/`. Mesuré le 2 décembre :
+   `https://ciamcapital.org/prediction/polymarket/` rend **404** — rien n'est encore en place.
+
+⚠️ `API_JETON` **vide, ou de moins de 24 caractères** ⇒ `src/api.ts` **REFUSE DE DÉMARRER**
+(`process.exit(1)`) : il ne sert pas « tout en 401 », il ne sert rien du tout. Le jeton vit dans
+`secrets.env` sur le VPS, et la CI le signale en `::warning::` s'il manque. Aucune coordonnée du
+jeton n'est injectée par ce vhost : la personne devant l'écran apporte le sien
+(`jetonRequis: true` dans son `config.js`).
+
+## Écarté : le tunnel Cloudflare, et Access à la place du mot de passe
+
+🔴 **Cette voie a été ABANDONNÉE le 1er décembre 2026** devant la friction de l'onboarding Zero
+Trust (nom d'équipe, plan, **moyen de paiement réclamé même en Free**) : « c'est nécessaire
+vraiment ? passons ça et faisons l'essentiel ». Le service `tunnel` du `docker-compose.yml`
+reste écrit mais **inerte** — la CI ne le démarre pas, et aucun jeton n'a été posé. Ce qui suit
+est conservé pour le jour où on le reprendra ; **rien ici n'est à faire aujourd'hui**.
+
+Le service `tunnel` du `docker-compose.yml` ouvre une connexion
+**sortante** vers Cloudflare, qui lui renvoie le trafic de `ciam.ciamcapital.org`. Donc
+**aucun port de plus**, et l'IP du VPS reste invisible.
+
+🔴 **`network_mode: host`, et c'est ce qui rend le montage sûr.** La parade naturelle au
+« aucun pare-feu » serait `ufw` — mais l'activer sur la machine qui porte la **production de
+BOLO** sans `ufw allow 22` coupe le SSH. En réseau hôte, `cloudflared` atteint
+`127.0.0.1:8088` : le vhost peut donc repasser en **`listen 127.0.0.1:8088`** et devenir
+injoignable depuis Internet **sans toucher au réseau de la machine**.
+
+**L'état de départ, mesuré** (`node sondes/sonde-exposition.mjs`, 1er décembre 2026) :
+`http://187.124.169.251:8088/` répond **401** — la page est exposée — et
+`ciam.ciamcapital.org` n'existe pas encore (`ENOTFOUND`). Le domaine est chez **Hostinger**
+(`lunar/solar.dns-parking.com`), pas chez Cloudflare.
+
+### L'ordre des gestes, et il compte
+
+1. **Le domaine passe sous Cloudflare.** *Add a site* → `ciamcapital.org` → Free. Vérifier que
+   le scan a bien repris l'existant **avant** de changer les NS chez Hostinger :
+   `A 147.79.116.176` + `A 77.37.50.152`, les deux `AAAA` (`2a02:4780:37:7696:…3d01` et
+   `2a02:4780:2a:bf61:…e6eb`), `MX 0 .` (null MX) et `TXT v=spf1 -all`.
+   ⚠ Ce domaine **n'a aucun mail** (null MX + SPF `-all`) : c'est ce qui rend la bascule peu
+   risquée. Ne pas « compléter » ces deux lignes au passage.
+2. **Créer le tunnel** : Zero Trust → Networks → Tunnels → *Create a tunnel* → `cloudflared`.
+   Copier le jeton et le poser **sur le VPS uniquement**, dans `secrets.env` (`0600`, uid 1000,
+   hors dépôt, hors image) : `TUNNEL_TOKEN=eyJhIjoi…`.
+   🔴 **Jamais dans le `.env`** : la CI le réécrit à chaque déploiement.
+3. `docker compose up -d tunnel`, puis vérifier **Healthy** dans le dashboard.
+4. **La route publique se déclare dans le dashboard**, pas dans un fichier : hostname
+   `ciam.ciamcapital.org` → service `http://127.0.0.1:8088`. Deux sources de vérité pour une
+   même route se lisent en 502 le jour où elles divergent.
+5. **Access AVANT de donner l'URL à qui que ce soit** : Zero Trust → Access → Applications →
+   *Add a self-hosted application* → ce hostname → policy *Allow* sur son e-mail, méthode
+   **One-time PIN**. C'est ce qui remplace `auth_basic`.
+6. **Puis seulement** fermer le port : `listen 8088` → `listen 127.0.0.1:8088` (et son `[::]`)
+   dans `deploiement/nginx-ciam.conf`, `nginx -t`, reload. Le tunnel continue de servir.
+   ⚠ **Dans cet ordre.** Fermer avant l'étape 5 coupe le seul accès ; retirer `auth_basic`
+   avant l'étape 6 rend la page publique.
+7. `node sondes/sonde-exposition.mjs` doit être **vert sur les trois points** : port direct
+   injoignable, hostname gardé par Access, `/etat.json` muet sans authentification.
+8. Une fois le tout vert, `auth_basic` peut sauter du vhost (Access est la seule porte), et le
+   mot de passe de `/root/ciam-acces.txt` n'a plus de rôle.
+
+⚠️ **L'image du tunnel est à épingler par digest**, comme celle du collecteur — ce dépôt ne
+déploie pas un `latest` qui bouge. Après le premier tir :
+`docker image inspect --format '{{index .RepoDigests 0}}' cloudflare/cloudflared:latest`, puis
+`IMAGE_TUNNEL=cloudflare/cloudflared@sha256:…` dans le `.env`.
+
+⚠️ **Pas de `healthcheck` sur ce conteneur** : l'image ne porte ni shell ni client HTTP, donc
+toute commande de test échouerait et ferait passer un tunnel **sain** pour malade.
+
+⚠️ **La CI ne démarrera pas ce service, et c'est voulu** — vérifié dans `collecteur.yml` :
+elle copie le `docker-compose.yml` puis lance `docker compose up -d --force-recreate
+collecteur api`, en **nommant** les services et **sans** `--remove-orphans`. Le tunnel se
+lance donc **une fois à la main** (`docker compose up -d tunnel`), un déploiement ne le
+redémarre pas, et son `restart: unless-stopped` le ramène après un reboot du VPS. 🔴 Le
+lancer **avant** d'avoir posé `TUNNEL_TOKEN` le ferait redémarrer en boucle.
 
 ## Ce qu'il reste
 
@@ -155,6 +269,13 @@ Let's Encrypt et faire tourner le mot de passe.
       dans la file, pour mesurer la probabilité d'être servi — et surtout celle de rester à une
       seule jambe. Rien n'avance avant ce chiffre.
 - [ ] Règle de sortie de jambe seule, avec échéance dure avant l'expiration.
-- [ ] Front de surveillance (Hostinger).
+- [ ] **Poser le vhost de l'API** : certificat Origin en place, puis `git push origin master`,
+      puis `node sondes/sonde-api-publique.mjs` vert sur ses quatre points.
+- [ ] **Front de surveillance (Hostinger)** : `node outils/construire-dist.mjs
+      https://api.ciamcapital.org`, puis téléverser `dist/` dans
+      `public_html/prediction/polymarket/` — aujourd'hui **404**.
+- [ ] **Le 8088 reste en clair derrière `auth_basic`**, le tunnel étant écarté. Dette connue :
+      aucun pare-feu sur la machine, donc le port est public. À reprendre si la page privée
+      doit sortir du poste de Raoul.
 - [ ] Signature des ordres (EIP-712 + dérivation des identifiants L2). **Exige une clé privée
       dédiée** et l'adresse du proxy wallet ; rien de tout cela n'est requis avant.

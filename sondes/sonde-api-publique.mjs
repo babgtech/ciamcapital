@@ -85,20 +85,46 @@ if (etat.erreur !== undefined) {
   );
 }
 
-// ── 3. Le preflight, et l en-tete en DOUBLE ──────────────────────────────
-const pre = await tirer('/v1/etat', {
-  method: 'OPTIONS',
-  headers: {
-    origin: ORIGINE,
-    'access-control-request-method': 'GET',
-    'access-control-request-headers': 'authorization',
-  },
-});
-if (pre.erreur !== undefined) {
-  dit(false, `le preflight depuis ${ORIGINE} aboutit`, `🔴 ${pre.erreur}`);
-} else {
+// ── 3. 🔴 LE PREFLIGHT, SUR CHAQUE ORIGINE QUI SERT REELLEMENT LA PAGE ───
+//
+// Hostinger sert la page sur `ciamcapital.org` ET sur `www.ciamcapital.org`,
+// sans rediriger de l une vers l autre : les deux sont donc de vraies
+// origines, et il faut les mesurer TOUTES LES DEUX. Cette sonde n en testait
+// qu une, la nue — elle etait donc VERTE pendant que la page chargee avec le
+// `www.` etait morte. Le navigateur ne disait que `Failed to fetch`, et la
+// page `ETAT ILLISIBLE`, sans jamais nommer l origine. Mesure du 02/12/2026.
+//
+// 🔴 L autorisation est comparee a l IDENTIQUE (`aco === origine`), pas par
+//    presence : une API qui reflechit n importe quelle origine passerait.
+const ORIGINES = (process.env.ORIGINES ?? `${ORIGINE},https://www.ciamcapital.org`)
+  .split(',')
+  .map((o) => o.trim())
+  .filter(Boolean);
+
+const preflight = (origine) =>
+  tirer('/v1/etat', {
+    method: 'OPTIONS',
+    headers: {
+      origin: origine,
+      'access-control-request-method': 'GET',
+      'access-control-request-headers': 'authorization',
+    },
+  });
+
+for (const origine of ORIGINES) {
+  const pre = await preflight(origine);
+  if (pre.erreur !== undefined) {
+    dit(false, `le preflight depuis ${origine} aboutit`, `🔴 ${pre.erreur}`);
+    continue;
+  }
   const aco = pre.h.get('access-control-allow-origin');
-  dit(aco != null, `le preflight autorise ${ORIGINE}`, aco ?? '🔴 aucun `Access-Control-Allow-Origin`');
+  dit(
+    aco === origine,
+    `le preflight autorise ${origine}`,
+    aco == null
+      ? '🔴 aucun `Access-Control-Allow-Origin` : la page chargee sur cette adresse dira `Failed to fetch`'
+      : aco,
+  );
   /**
    * 🔴 `fetch` FUSIONNE les en-tetes repetes en une seule chaine separee par
    *    des virgules. Une virgule ici veut donc dire DEUX en-tetes — nginx et
@@ -108,12 +134,30 @@ if (pre.erreur !== undefined) {
   if (aco) {
     dit(
       !aco.includes(','),
-      '`Access-Control-Allow-Origin` n est pas en double',
+      `Access-Control-Allow-Origin n est pas en double pour ${origine}`,
       aco.includes(',') ? `🔴 deux en-tetes : « ${aco} »` : 'un seul',
     );
   }
 }
 
+// ── 4. 🔴 ET UNE ORIGINE ETRANGERE DOIT ETRE REFUSEE ─────────────────────
+//
+// Sans cette mesure, la precedente passerait au vert sur une API devenue
+// permissive (`*`, ou une origine reflechie sans controle) : n importe quel
+// site pourrait alors lire le solde et les positions depuis le navigateur de
+// la personne qui a saisi son jeton.
+const INTRUSE = 'https://origine-non-autorisee.invalid';
+const intrus = await preflight(INTRUSE);
+if (intrus.erreur !== undefined) {
+  dit(false, 'le preflight d une origine etrangere aboutit', `🔴 ${intrus.erreur}`);
+} else {
+  const aco = intrus.h.get('access-control-allow-origin');
+  dit(
+    aco == null,
+    'une origine etrangere est REFUSEE',
+    aco == null ? 'aucun en-tete, comme attendu' : `🔴 autorisee : « ${aco} »`,
+  );
+}
 console.log(
   echecs === 0
     ? '\n✅ Le front peut appeler cette API, et elle ne donne rien sans jeton.\n'

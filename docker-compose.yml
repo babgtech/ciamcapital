@@ -57,7 +57,18 @@ services:
       SANTE_URL: http://collecteur:8091/sante
       DOSSIER_AGREGAT: /app/donnees/agregat
       PERIODE_ETAT_MS: ${PERIODE_ETAT_MS:-20000}
-      API_ORIGINES: ${API_ORIGINES:-https://ciamcapital.org}
+      # 🔴 `environment:` L EMPORTE SUR `env_file:`. Poser API_ORIGINES dans
+      # secrets.env ne sert donc A RIEN — la ligne ci-dessous l ecrase. Et
+      # `${...}` est interpole depuis le `.env` du projet, que la CI REECRIT :
+      # une valeur posee la est perdue au deploiement suivant. Le seul endroit
+      # qui tient est donc ce defaut.
+      #
+      # 🔴 LES DEUX ORIGINES. Hostinger sert la page sur ciamcapital.org ET sur
+      # www.ciamcapital.org, sans rediriger de l une vers l autre. Avec la
+      # seule origine nue, la page chargee avec le `www.` voyait son appel
+      # refuse par le navigateur et affichait `ETAT ILLISIBLE / Failed to
+      # fetch` — un message qui ne nomme pas sa cause. Mesure du 02/12/2026.
+      API_ORIGINES: ${API_ORIGINES:-https://ciamcapital.org,https://www.ciamcapital.org}
       API_PLAFOND: ${API_PLAFOND:-120}
     volumes:
       # En LECTURE SEULE : l API n a aucune raison d ecrire dans les donnees.

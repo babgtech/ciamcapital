@@ -503,7 +503,19 @@ async function relire() {
     $('mot').textContent = 'ÉTAT ILLISIBLE';
     // Une page qui n'atteint pas son backend doit le dire, pas rester figée sur
     // les derniers chiffres comme s'ils étaient encore vrais.
-    $('pourquoi').textContent = String(err && err.message ? err.message : err);
+    //
+    // 🔴 « Failed to fetch » NE NOMME RIEN. C'est le seul message que le
+    // navigateur donne au JavaScript quand c'est LUI qui a jeté la réponse :
+    // origine refusée par l'API (CORS), nom non résolu, ou blocage local. La
+    // vraie raison n'est que dans la console. Le 02/12/2026 la page était
+    // chargée depuis `www.ciamcapital.org`, une origine que l'API
+    // n'autorisait pas — et ce message a coûté une heure de recherche. On
+    // écrit donc l'origine et la cible, les deux seules choses que la page
+    // connaisse de son propre appel.
+    const detail = String(err && err.message ? err.message : err);
+    $('pourquoi').textContent = detail === 'Failed to fetch'
+      ? `${CFG.api || 'le relais'} injoignable depuis ${location.origin} — origine refusée par l'API, nom non résolu, ou blocage local (la console le dit)`
+      : detail;
   }
 }
 relire();

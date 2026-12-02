@@ -43,7 +43,17 @@ import { createServer, type ServerResponse } from 'node:http';
 import { marchesAVenir, heureDeLaPlace, WSS, type Marche } from './place.ts';
 import { Carnets, PlaceEnFile, margeCents, enPrix, type CarnetJeton } from './carnet.ts';
 import { Passeur } from './ordres.ts';
-import { lire as lireReglages, gainNetCompletionTaker, perteSortieTaker, DEFAUTS, type Reglages } from './reglages.ts';
+import {
+  lire as lireReglages,
+  gainNetCompletionTaker,
+  perteSortieTaker,
+  partsPourMontant,
+  gainAllerRetourMaker,
+  coutCoupeAllerRetour,
+  fraisTakerParPart,
+  DEFAUTS,
+  type Reglages,
+} from './reglages.ts';
 
 const PORT = Number(process.env.PORT_MOTEUR ?? 8093);
 /**
@@ -74,7 +84,11 @@ const L = (...a: unknown[]): void => console.log(new Date().toISOString(), '[mot
 
 export type Evenement = {
   t: string;
-  genre: 'MARCHES' | 'OCCASION' | 'POSE' | 'FILE' | 'REMPLISSAGE' | 'COMPLET' | 'BOITEUX' | 'COMPLETION' | 'COUPE' | 'EXPIRE' | 'REGLAGES' | 'ARME' | 'ENNUI' | 'ETAT';
+  genre:
+    | 'MARCHES' | 'OCCASION' | 'POSE' | 'FILE' | 'REMPLISSAGE' | 'COMPLET' | 'BOITEUX'
+    | 'COMPLETION' | 'COUPE' | 'EXPIRE' | 'REGLAGES' | 'ARME' | 'ENNUI' | 'ETAT'
+    // Aller-retour : l achat pose, la vente partie, la boucle fermee.
+    | 'ACHAT' | 'VENTE' | 'BOUCLE';
   texte: string;
   donnees?: Record<string, unknown>;
 };
@@ -145,6 +159,10 @@ const bilan = {
    */
   perteEstimeePorteeUsdc: 0,
   jambesPortees: 0,
+  /** Aller-retours boucles : achete puis revendu, frais nuls des deux cotes. */
+  allerRetoursBoucles: 0,
+  /** Positions soldees EN CROISANT faute de vente maker. Le cout du risque. */
+  coupes: 0,
   /** Frais takers reellement preleves, lus dans `feeRateBps` du canal `user`. */
   fraisUsdc: 0,
   completions: 0,
@@ -161,7 +179,8 @@ function verifierJour(): void {
   emettre('ETAT', `nouveau jour : bilan remis a zero (la veille : ${bilanNet().toFixed(2)} USDC)`);
   Object.assign(bilan, {
     jour: j, acquisUsdc: 0, ensemblesComplets: 0, realiseUsdc: 0, jambesSoldees: 0,
-    perteEstimeePorteeUsdc: 0, jambesPortees: 0, fraisUsdc: 0, completions: 0,
+    perteEstimeePorteeUsdc: 0, jambesPortees: 0, allerRetoursBoucles: 0, coupes: 0,
+    fraisUsdc: 0, completions: 0,
   });
 }
 
@@ -376,40 +395,62 @@ async function traiterBoiteux(c: Cycle): Promise<void> {
   //    suite, attendre ne coute rien tant que le marche ne bouge pas.
   if (!echue) return;
 
-  // 🔴 LA VENTE N EST PAS IMPLEMENTEE, ET ON NE FAIT PAS SEMBLANT.
+  // 🔴 ON VEND POUR DE VRAI DEPUIS LE 02/12/2026.
   //
-  // Solder une jambe detenue demande un ordre `side: SELL`, que le passeur
-  // n expose pas : il n ACHETE que des jambes. La premiere version appelait
-  // ici `prendre(detenueJeton, bid, 0)` — un ACHAT de ZERO part sur la jambe
-  // qu on detient, qui ne vend rien — puis inscrivait la perte en REALISE.
-  // Le bilan affichait donc une perte encaissee pour une vente qui n avait
-  // jamais eu lieu, et le net du jour etait FAUX. Trouve le 02/12/2026 en
-  // relisant ce chemin.
+  // Avant, ce chemin appelait `prendre(detenueJeton, bid, 0)` — un ACHAT de
+  // ZERO part sur la jambe qu on detient, qui ne vend rien — puis inscrivait
+  // la perte en REALISE. Le bilan affichait donc une perte encaissee pour une
+  // vente qui n avait jamais eu lieu. Puis, le temps que `vendre()` existe, la
+  // jambe etait declaree PORTEE jusqu a la resolution : honnete, mais c est la
+  // perte MAXIMALE. Maintenant `passeur.vendre(..., maker: false)` croise vers
+  // le bas et sort la position.
   //
-  // Tant que `vendre()` n existe pas, la seule chose honnete est de RETIRER la
-  // cotation inutile, de dire que la jambe est PORTEE jusqu a la resolution —
-  // ce qui est la perte MAXIMALE, pas la perte coupee — et de chiffrer cette
-  // perte comme une ESTIMATION, dans un seau a part qui ne se melange pas au
-  // realise.
+  // On retire d abord la cotation d achat devenue inutile : la laisser, c est
+  // risquer d etre servi sur la jambe manquante APRES avoir solde l autre.
   if (passeur) await passeur.retirer(manquanteJeton);
-  c.etat = 'EXPIRE';
-  if (perte !== null) {
+
+  if (bid === null || perte === null) {
+    // Carnet illisible : on ne vend pas a l aveugle. La position est portee, et
+    // c est dit comme tel — dans un seau qui ne se melange pas au realise.
+    c.etat = 'EXPIRE';
     bilan.jambesPortees += partsDetenues;
-    bilan.perteEstimeePorteeUsdc += perte * partsDetenues;
-  }
-  emettre(
-    'COUPE',
-    `🔴 jambe ${detenueEstYes ? 'YES' : 'NO'} seule a l echeance sur ${c.slug.replace('btc-updown-5m-', '')} : ` +
-      `${partsDetenues} parts PORTEES jusqu a la resolution. La vente n est pas implementee (il faut side=SELL). ` +
-      `Perte ESTIMEE si on avait pu vendre : ${perte === null ? 'carnet illisible' : `${(perte * 100).toFixed(2)}c/part`}.`,
-    {
+    emettre('COUPE', `🔴 ${partsDetenues} parts a solder sur ${c.slug.replace('btc-updown-5m-', '')} mais le carnet est illisible — position PORTEE jusqu a la resolution`, {
       slug: c.slug,
       parts: partsDetenues,
-      perteEstimeeCents: perte === null ? null : Number((perte * 100).toFixed(2)),
-      venteImplementee: false,
       portee: true,
-    },
-  );
+    });
+    clore(c);
+    return;
+  }
+
+  const vente = passeur ? await passeur.vendre(detenueJeton, bid, partsDetenues, false) : null;
+  if (vente && !vente.ok) {
+    // Une vente refusee ne doit PAS etre comptee comme realisee.
+    c.etat = 'EXPIRE';
+    bilan.jambesPortees += partsDetenues;
+    bilan.perteEstimeePorteeUsdc += perte * partsDetenues;
+    emettre('COUPE', `🔴 vente REFUSEE (${vente.refus ?? '?'}) sur ${partsDetenues} parts — position PORTEE. ${vente.message ?? ''}`, {
+      slug: c.slug,
+      parts: partsDetenues,
+      refus: vente.refus,
+      portee: true,
+    });
+    clore(c);
+    return;
+  }
+
+  c.etat = 'SOLDE';
+  bilan.jambesSoldees += partsDetenues;
+  bilan.realiseUsdc -= perte * partsDetenues;
+  bilan.fraisUsdc += fraisTakerParPart(enPrix(bid)) * partsDetenues;
+  bilan.coupes += 1;
+  emettre('COUPE', `🔴 jambe ${detenueEstYes ? 'YES' : 'NO'} seule SOLDEE a ${enPrix(bid)} sur ${c.slug.replace('btc-updown-5m-', '')} — ${(perte * 100).toFixed(2)}c/part de perte sur ${partsDetenues} parts, frais takers compris`, {
+    slug: c.slug,
+    parts: partsDetenues,
+    prixSortie: enPrix(bid),
+    perteCents: Number((perte * 100).toFixed(2)),
+    aBlanc: vente?.statut === 'a_blanc',
+  });
   clore(c);
 }
 
@@ -428,6 +469,390 @@ function clore(c: Cycle): void {
     if (passeur) void passeur.toutRetirer();
   }
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// L ALLER-RETOUR : acheter en maker, revendre `spreadCible` plus haut.
+//
+// 🔴 CE MODE N A AUCUNE GARANTIE DE PROFIT, et c est la difference de fond
+//    avec les ensembles complets. Un ensemble paie 1,00 $ a la resolution quoi
+//    qu il arrive ; ici, si l achat est servi et que la vente ne l est pas, on
+//    est LONG dans un marche qui bouge de 26,5 cents la minute — soit 0,44
+//    cent par seconde. La seule chose qui borne la perte est `delaiCoupeMs`.
+//
+// 🟢 CE QUI REND LA SORTIE RAPIDE : la vente est PRE-SIGNEE a l instant ou
+//    l achat est pose, pas apres son remplissage. Quand le remplissage arrive,
+//    il ne reste que l envoi — ~32 ms depuis le VPS. On retire ainsi du chemin
+//    critique les 2,4 ms de signature, et surtout le RISQUE qu une signature a
+//    froid (164 ms sur un marche neuf) tombe au pire moment.
+//
+// ⚠️ « Moins d une milliseconde » n est pas atteignable, et aucun code ne le
+//    rendra possible : le plancher est l aller-retour reseau vers la place,
+//    mesure a 32 ms depuis le VPS. Ce qui est atteignable, c est de REAGIR en
+//    ~32 ms et de MESURER chaque saut — ce que fait `latence` ci-dessous.
+
+type EtatTour = 'ACHAT_POSE' | 'ACHETE' | 'VENTE_POSEE' | 'BOUCLE' | 'COUPE' | 'EXPIRE';
+
+type Tour = {
+  slug: string;
+  fin: number;
+  jeton: string;
+  cote: 'YES' | 'NO';
+  parts: number;
+  centsAchat: number;
+  centsVente: number;
+  etat: EtatTour;
+  aBlanc: boolean;
+  /** Parts achetees confirmees par le canal `user`. */
+  achetees: number;
+  /** Parts dont la vente est DEJA partie : evite de vendre deux fois. */
+  couvertes: number;
+  /** Parts revendues confirmees. */
+  vendues: number;
+  venteSignee: unknown | null;
+  fileAchat: PlaceEnFile;
+  /** Les horodatages. C est d eux que sort la latence affichee. */
+  tDecision: number;
+  tAchatPose: number | null;
+  tRemplissage: number | null;
+  tVentePosee: number | null;
+  tFin: number | null;
+  latence: { achatMs: number | null; signatureVenteMs: number | null; venteMs: number | null };
+};
+
+const tours = new Map<string, Tour>();
+
+/** Choisit la jambe la plus ACCUEILLANTE : celle dont l ecart est le plus large. */
+function meilleureJambe(m: Marche): { jeton: string; cote: 'YES' | 'NO'; carnet: CarnetJeton; achat: number; vente: number; ecart: number } | null {
+  const candidats: { jeton: string; cote: 'YES' | 'NO'; carnet: CarnetJeton; achat: number; vente: number; ecart: number }[] = [];
+  for (const [i, jeton] of m.jetons.entries()) {
+    const c = carnets.connu(jeton);
+    if (!c || !c.exploitable()) continue;
+    const a = c.meilleurAchat();
+    const v = c.meilleureVente();
+    if (a === null || v === null) continue;
+    candidats.push({ jeton, cote: i === 0 ? 'YES' : 'NO', carnet: c, achat: a, vente: v, ecart: v - a });
+  }
+  candidats.sort((x, y) => y.ecart - x.ecart);
+  return candidats[0] ?? null;
+}
+
+async function tenterTour(m: Marche): Promise<void> {
+  if (tours.has(m.slug)) return;
+  const t = maintenantPlace();
+  if (m.fin - t < reglages.echeanceSortieS) return;
+
+  const j = meilleureJambe(m);
+  if (!j) return;
+
+  // ════════════════════════════════════════════════════════════════════════
+  // 🔴 LA CONDITION QUI DECIDE DE TOUT, ET CE N EST PAS LA LATENCE.
+  //
+  // `decalageTicks` s applique AUSSI ici, et c est tout ce qui separe un bot
+  // qui ne sera JAMAIS servi d un bot qui peut l etre.
+  //
+  //   decalage 0  -> on achete AU meilleur achat : on rejoint la file DERRIERE
+  //                  toute la profondeur. Mesure du 02/12/2026 sur un marche
+  //                  reel : 634 et 906 parts devant nos 19. Aucune vitesse
+  //                  d execution ne fait remonter dans une file prix-puis-temps
+  //                  — seul le PRIX le fait. A 0 ms on serait toujours 634
+  //                  parts derriere.
+  //   decalage -1 -> on AMELIORE d un cent : on devient le meilleur achat, donc
+  //                  PREMIER de la file, plus personne devant. Ca coute un cent
+  //                  pris sur le spread.
+  //
+  // Et les deux prix doivent tenir DANS l ecart du carnet :
+  //   - l achat ne doit pas croiser la meilleure vente (sinon on est taker, et
+  //     `postOnly` le refuserait de toute facon) ;
+  //   - la vente ne doit pas se poser AU-DESSUS de la meilleure vente, la ou
+  //     personne ne vient jamais — l achat resterait nu jusqu a la coupe.
+  //
+  // Il faut donc de la place pour `spread` ET pour l amelioration. Sur un
+  // carnet a 1 cent d ecart (le cas courant : 0,51 / 0,52) il n y a de place NI
+  // pour ameliorer, NI pour un spread de 2 : les deux files se prennent par
+  // l arriere, ou pas du tout.
+  const centsAchat = j.achat - reglages.decalageTicks;
+  const centsVente = centsAchat + reglages.spreadCibleCents;
+  if (centsAchat < 1 || centsVente > 99) return;
+  if (centsAchat >= j.vente) return;
+  if (centsVente > j.vente) return;
+
+  // Combien de parts sont devant nous a NOTRE prix. 0 = on est en tete de file,
+  // et c est la seule situation ou la vitesse se met a compter.
+  const devantNous = j.carnet.tailleA(centsAchat, true);
+
+  // La taille : le montant en dollars l emporte quand il est pose.
+  let parts: number;
+  if (reglages.montantUsdc > 0) {
+    const p = partsPourMontant(reglages.montantUsdc, enPrix(centsAchat));
+    if (p === null) {
+      // 🔴 On REFUSE, et on dit pourquoi. Poser « au plus proche » depenserait
+      // plus que le montant demande, ou moins que le minimum de la place.
+      emettre('ENNUI', `montant ${reglages.montantUsdc} $ insuffisant a ${enPrix(centsAchat)} : il faut au moins ${(5 * enPrix(centsAchat)).toFixed(2)} $ pour les 5 parts minimales`, {
+        montantUsdc: reglages.montantUsdc,
+        prix: enPrix(centsAchat),
+        montantMini: Number((5 * enPrix(centsAchat)).toFixed(2)),
+      });
+      return;
+    }
+    parts = p;
+  } else {
+    parts = reglages.taillePartsParJambe;
+  }
+  if (bilan.partsEnVol + parts > reglages.plafondPartsEnVol) return;
+
+  const tDecision = Date.now();
+  emettre('OCCASION', `${m.slug.replace('btc-updown-5m-', '')} ${j.cote} ecart ${j.ecart}c : acheter ${parts}@${enPrix(centsAchat)} puis revendre @${enPrix(centsVente)} (+${reglages.spreadCibleCents}c) — ${devantNous === 0 ? 'EN TETE DE FILE' : `${devantNous} parts devant nous`}`, {
+    slug: m.slug,
+    cote: j.cote,
+    ecartCents: j.ecart,
+    parts,
+    prixAchat: enPrix(centsAchat),
+    prixVente: enPrix(centsVente),
+    spreadCents: reglages.spreadCibleCents,
+    gainSiBoucle: Number((gainAllerRetourMaker(reglages.spreadCibleCents) * parts).toFixed(4)),
+    devantNous,
+    enTeteDeFile: devantNous === 0,
+    decalageTicks: reglages.decalageTicks,
+  });
+
+  // 🔴 Releve AVANT la pose : une fois notre ordre accepte, le niveau nous
+  // inclut, et on se compterait devant nous-memes.
+  const fileAchat = new PlaceEnFile(j.carnet, true, centsAchat, parts);
+
+  // L achat, seul (pas une paire) : on passe par `posterSigne` pour mesurer
+  // exactement le meme chemin que la vente, et pouvoir comparer les deux.
+  let achatMs: number | null = null;
+  let ok = true;
+  let aBlanc = true;
+  if (passeur) {
+    const signe = await passeur.preSigner(j.jeton, centsAchat, parts, false);
+    if (signe.ordre === null) {
+      fileAchat.fermer();
+      emettre('ENNUI', `signature de l achat en echec : ${signe.ennui}`, { slug: m.slug });
+      return;
+    }
+    const r = await passeur.posterSigne(signe.ordre, { jeton: j.jeton, cents: centsAchat, parts }, 'ACHAT maker');
+    achatMs = r.dureeMs;
+    ok = r.ok;
+    aBlanc = r.statut === 'a_blanc';
+    if (!ok) {
+      fileAchat.fermer();
+      emettre('ACHAT', `REFUSE : ${r.refus ?? r.statut ?? '?'}`, { slug: m.slug, refus: r.refus, message: r.message });
+      return;
+    }
+  }
+
+  const leTour: Tour = {
+    slug: m.slug,
+    fin: m.fin,
+    jeton: j.jeton,
+    cote: j.cote,
+    parts,
+    centsAchat,
+    centsVente,
+    etat: 'ACHAT_POSE',
+    aBlanc,
+    achetees: 0,
+    couvertes: 0,
+    vendues: 0,
+    venteSignee: null,
+    fileAchat,
+    tDecision,
+    tAchatPose: Date.now(),
+    tRemplissage: null,
+    tVentePosee: null,
+    tFin: null,
+    latence: { achatMs, signatureVenteMs: null, venteMs: null },
+  };
+  tours.set(m.slug, leTour);
+  if (!aBlanc) bilan.partsEnVol += parts;
+
+  emettre('ACHAT', `${aBlanc ? 'A BLANC' : 'POSE'} ${parts}@${enPrix(centsAchat)} sur ${m.slug.replace('btc-updown-5m-', '')} ${j.cote}${achatMs === null ? '' : ` en ${achatMs.toFixed(0)} ms`} — devant nous ${fileAchat.devantAuDepart} parts`, {
+    slug: m.slug,
+    parts,
+    prix: enPrix(centsAchat),
+    achatMs: achatMs === null ? null : Math.round(achatMs),
+    devant: fileAchat.devantAuDepart,
+  });
+
+  // 🟢 LA VENTE EST PRE-SIGNEE MAINTENANT, pas au remplissage. C est tout ce
+  // qui nous separe de la vitesse maximale possible.
+  if (passeur) {
+    const s = await passeur.preSigner(j.jeton, centsVente, parts, true);
+    leTour.latence.signatureVenteMs = s.dureeMs;
+    if (s.ordre === null) {
+      emettre('ENNUI', `pre-signature de la vente en echec : ${s.ennui} — la sortie devra etre signee au remplissage`, { slug: m.slug });
+    } else {
+      leTour.venteSignee = s.ordre;
+      emettre('VENTE', `pre-signee @${enPrix(centsVente)} en ${s.dureeMs.toFixed(1)} ms — elle part a l instant du remplissage`, {
+        slug: m.slug,
+        prix: enPrix(centsVente),
+        signatureMs: Number(s.dureeMs.toFixed(1)),
+      });
+    }
+  }
+}
+
+/**
+ * L achat vient d etre servi : on envoie la vente IMMEDIATEMENT.
+ * Appelee depuis le canal `user`, pas depuis la boucle de 250 ms — attendre le
+ * prochain tour ajouterait jusqu a 250 ms a la seule etape qui compte.
+ */
+async function surRemplissageAchat(t: Tour, servies: number): Promise<void> {
+  t.achetees = servies;
+  if (t.tRemplissage === null) t.tRemplissage = Date.now();
+  const aCouvrir = servies - t.couvertes;
+  if (aCouvrir <= 0) return;
+  t.etat = 'ACHETE';
+  if (!passeur) return;
+
+  // 🔴 On ne vend QUE ce qu on detient. L ordre pre-signe porte la taille
+  // ENTIERE : sur un remplissage PARTIEL il serait refuse par la place (on ne
+  // vend pas a decouvert). On re-signe alors pour la quantite reelle, ce qui
+  // coute 2,4 ms — le prix a payer pour couvrir l exposition tout de suite au
+  // lieu d attendre le reste du remplissage.
+  const partiel = aCouvrir < t.parts;
+  let resultat;
+  if (!partiel && t.venteSignee) {
+    resultat = await passeur.posterSigne(t.venteSignee as never, { jeton: t.jeton, cents: t.centsVente, parts: aCouvrir }, 'VENTE maker (pre-signee)');
+    t.venteSignee = null;
+  } else {
+    const s = await passeur.preSigner(t.jeton, t.centsVente, aCouvrir, true);
+    if (s.ordre === null) {
+      emettre('ENNUI', `vente partielle impossible a signer : ${s.ennui}`, { slug: t.slug });
+      return;
+    }
+    resultat = await passeur.posterSigne(s.ordre, { jeton: t.jeton, cents: t.centsVente, parts: aCouvrir }, `VENTE maker (${aCouvrir}/${t.parts}, re-signee)`);
+  }
+
+  t.tVentePosee = Date.now();
+  t.latence.venteMs = resultat.dureeMs;
+  if (resultat.ok) {
+    t.couvertes += aCouvrir;
+    t.etat = 'VENTE_POSEE';
+  }
+
+  // 🔴 LE CHIFFRE QU IL FAUT VOIR : du remplissage de l achat a la vente
+  // acceptee par la place.
+  const reaction = t.tRemplissage === null ? null : t.tVentePosee - t.tRemplissage;
+  emettre('VENTE', `${resultat.ok ? 'PARTIE' : 'REFUSEE'} ${aCouvrir}@${enPrix(t.centsVente)}${partiel ? ' (remplissage partiel, re-signee)' : ' (pre-signee)'} — reaction ${reaction === null ? '?' : reaction} ms, envoi ${resultat.dureeMs.toFixed(0)} ms`, {
+    slug: t.slug,
+    parts: aCouvrir,
+    prix: enPrix(t.centsVente),
+    reactionMs: reaction,
+    envoiMs: Math.round(resultat.dureeMs),
+    preSignee: !partiel,
+    refus: resultat.refus,
+  });
+}
+
+/** Fait avancer les allers-retours : boucle fermee, coupe, echeance. */
+async function avancerTours(): Promise<void> {
+  const t = maintenantPlace();
+  for (const x of [...tours.values()]) {
+    // A blanc, on simule le remplissage par l estimation de file : c est tout
+    // l interet du mode, voir le cycle se derouler sans engager un dollar.
+    if (x.aBlanc) {
+      const estime = x.fileAchat.servieEstimee;
+      if (estime > x.achetees) await surRemplissageAchat(x, estime);
+    }
+
+    // Boucle fermee : tout ce qui a ete achete a ete revendu.
+    if (x.vendues >= x.parts && x.parts > 0) {
+      x.etat = 'BOUCLE';
+      x.tFin = Date.now();
+      const gain = gainAllerRetourMaker(x.centsVente - x.centsAchat) * x.vendues;
+      bilan.allerRetoursBoucles += 1;
+      bilan.realiseUsdc += gain;
+      emettre('BOUCLE', `🟢 BOUCLE FERMEE sur ${x.slug.replace('btc-updown-5m-', '')} ${x.cote} : ${x.vendues} parts achetees ${enPrix(x.centsAchat)} revendues ${enPrix(x.centsVente)} = +${gain.toFixed(4)} USDC, frais NULS (maker des deux cotes)`, {
+        slug: x.slug,
+        parts: x.vendues,
+        gainUsdc: Number(gain.toFixed(4)),
+        cycleMs: x.tFin - x.tDecision,
+        latence: x.latence,
+      });
+      cloreTour(x);
+      continue;
+    }
+
+    const echue = x.fin - t < reglages.echeanceSortieS;
+    const depuisRemplissage = x.tRemplissage === null ? null : Date.now() - x.tRemplissage;
+    const tropLong = depuisRemplissage !== null && depuisRemplissage > reglages.delaiCoupeMs;
+
+    // 🔴 LA COUPE. On detient des parts et la vente maker n est pas venue :
+    // on SORT EN CROISANT, rentable ou pas. Le marche bouge de 0,44 cent par
+    // seconde : attendre « encore un peu » est exactement ce qui transforme un
+    // spread de 2 cents en perte de 20.
+    const detenues = x.achetees - x.vendues;
+    if (detenues > 0 && (tropLong || echue)) {
+      const carnet = carnets.connu(x.jeton);
+      const bid = carnet?.meilleurAchat() ?? null;
+      if (passeur) await passeur.retirer(x.jeton);
+      if (bid === null) {
+        x.etat = 'EXPIRE';
+        emettre('COUPE', `🔴 ${detenues} parts a couper sur ${x.slug.replace('btc-updown-5m-', '')} mais le carnet est illisible — position PORTEE`, { slug: x.slug, parts: detenues });
+      } else {
+        const cout = coutCoupeAllerRetour(enPrix(x.centsAchat), enPrix(bid));
+        const r = passeur ? await passeur.vendre(x.jeton, bid, detenues, false) : null;
+        x.etat = 'COUPE';
+        if (!r || r.ok) {
+          bilan.coupes += 1;
+          bilan.realiseUsdc -= cout * detenues;
+          bilan.fraisUsdc += fraisTakerParPart(enPrix(bid)) * detenues;
+        }
+        emettre('COUPE', `🔴 COUPE ${detenues} parts a ${enPrix(bid)} (achetees ${enPrix(x.centsAchat)}) apres ${depuisRemplissage ?? '?'} ms ${echue && !tropLong ? '[echeance]' : '[delai depasse]'} — ${(cout * 100).toFixed(2)}c/part frais takers compris`, {
+          slug: x.slug,
+          parts: detenues,
+          prixSortie: enPrix(bid),
+          coutCents: Number((cout * 100).toFixed(2)),
+          raison: tropLong ? 'delai' : 'echeance',
+          refus: r?.refus ?? null,
+        });
+      }
+      x.tFin = Date.now();
+      cloreTour(x);
+      continue;
+    }
+
+    // Rien d achete et l echeance est la : on retire et on passe.
+    if (detenues === 0 && echue) {
+      if (passeur) await passeur.retirer(x.jeton);
+      x.etat = 'EXPIRE';
+      x.tFin = Date.now();
+      emettre('EXPIRE', `${x.slug.replace('btc-updown-5m-', '')} ${x.cote} echu sans remplissage — file parcourue ${x.fileAchat.vue()['avancementPct'] ?? '?'} %`, {
+        slug: x.slug,
+        file: x.fileAchat.vue(),
+      });
+      cloreTour(x);
+    }
+  }
+}
+
+function cloreTour(x: Tour): void {
+  x.fileAchat.fermer();
+  tours.delete(x.slug);
+  if (!x.aBlanc) bilan.partsEnVol = Math.max(0, bilan.partsEnVol - x.parts);
+  toursTermines.push({
+    slug: x.slug,
+    cote: x.cote,
+    etat: x.etat,
+    parts: x.parts,
+    achetees: x.achetees,
+    vendues: x.vendues,
+    spreadCents: x.centsVente - x.centsAchat,
+    cycleMs: x.tFin === null ? null : x.tFin - x.tDecision,
+    latence: x.latence,
+  });
+  if (toursTermines.length > 100) toursTermines.shift();
+
+  if (bilanNet() < -reglages.plafondPerteJourUsdc && coupeCircuit === null) {
+    coupeCircuit = `perte du jour ${bilanNet().toFixed(2)} USDC au-dela du plafond de ${reglages.plafondPerteJourUsdc}`;
+    emettre('ARME', `🔴🔴 COUPE-CIRCUIT : ${coupeCircuit}. Plus aucun ordre jusqu au redemarrage.`);
+    if (passeur) void passeur.toutRetirer();
+  }
+}
+
+const toursTermines: Record<string, unknown>[] = [];
 
 /** La boucle : une occasion a prendre, un cycle a faire avancer. */
 async function tour(): Promise<void> {
@@ -489,7 +914,16 @@ async function tour(): Promise<void> {
   // change, c est que `passeur.autorise` rend faux — et c est LUI qui empeche
   // l ordre de partir, pas une branche ici. Il n y a donc pas deux chemins,
   // un « sec » et un « reel », qui pourraient divergier.
-  for (const m of marchesSuivis) await tenterOuvrir(m);
+  //
+  // 🔴 ET LES DEUX MODES NE TOURNENT JAMAIS ENSEMBLE. Ils se disputeraient le
+  // meme carnet et le meme plafond de parts, et le bilan melangerait un gain
+  // GARANTI (ensemble complet) avec un gain ESPERE (aller-retour).
+  if (reglages.mode === 'ALLER_RETOUR') {
+    await avancerTours();
+    for (const m of marchesSuivis) await tenterTour(m);
+  } else {
+    for (const m of marchesSuivis) await tenterOuvrir(m);
+  }
 }
 
 // ═══════════════════════════════════════════════════════ le flux de la place
@@ -519,7 +953,12 @@ function brancher(jetons: string[]): void {
 async function rafraichirMarches(): Promise<void> {
   let m: Marche[];
   try {
-    m = await marchesAVenir(Math.max(1, reglages.marchesSimultanes));
+    // 🔴 `resteMiniS` : on n accepte QUE des marches qui vivront assez pour
+    // qu un cycle y tienne. Sans lui, les creneaux partaient sur un marche
+    // fini depuis 5 minutes et un autre a 4 secondes de la fin — voir
+    // l en-tete de `marchesAVenir`. On exige l echeance de sortie plus une
+    // marge : ouvrir pile a l echeance n aurait aucun sens.
+    m = await marchesAVenir(Math.max(1, reglages.marchesSimultanes), reglages.echeanceSortieS + 30);
   } catch (e) {
     emettre('ENNUI', `decouverte des marches : ${e instanceof Error ? e.message : String(e)}`);
     return;
@@ -535,6 +974,20 @@ async function rafraichirMarches(): Promise<void> {
     c.etat = 'EXPIRE';
     emettre('EXPIRE', `${c.slug.replace('btc-updown-5m-', '')} a disparu de la liste des marches ouverts`, { slug: c.slug });
     clore(c);
+  }
+  // 🔴 Et les allers-retours AUSSI. Les oublier ici laisserait un tour pointer
+  // un marche termine : sa position ne serait plus jamais coupee, et ses parts
+  // resteraient comptees dans le plafond pour toujours.
+  for (const x of [...tours.values()]) {
+    if (vivants.has(x.slug)) continue;
+    if (passeur) await passeur.retirer(x.jeton);
+    x.etat = 'EXPIRE';
+    x.tFin = Date.now();
+    emettre('EXPIRE', `${x.slug.replace('btc-updown-5m-', '')} ${x.cote} a disparu de la liste — ${x.achetees - x.vendues} part(s) non soldee(s)`, {
+      slug: x.slug,
+      nonSoldees: x.achetees - x.vendues,
+    });
+    cloreTour(x);
   }
 
   marchesSuivis = m;
@@ -619,6 +1072,31 @@ async function suivreNosOrdres(p: Passeur): Promise<void> {
               servie,
               statut: String(pay['status'] ?? ''),
             });
+          }
+
+          // ═══════════════════════════════════════════════════════════════
+          // 🔴 ET LES ALLERS-RETOURS. C EST ICI QUE LA VENTE PART.
+          //
+          // Pas dans la boucle de 250 ms : l attendre ajouterait jusqu a
+          // 250 ms a la SEULE etape qui compte — du remplissage de l achat a
+          // la cotation de sortie. On agit donc sur la trame elle-meme.
+          const cents = Math.round(prix * 100);
+          for (const x of tours.values()) {
+            if (x.aBlanc || x.jeton !== jeton) continue;
+            if (cents === x.centsAchat) {
+              // L ACHAT est servi : la vente pre-signee part tout de suite.
+              if (servie > x.achetees) {
+                x.fileAchat.confirmerRemplissage(servie);
+                emettre('REMPLISSAGE', `ACHAT servi : ${servie}/${x.parts} parts a ${prix}`, { slug: x.slug, servie, prix });
+                void surRemplissageAchat(x, servie);
+              }
+            } else if (cents === x.centsVente) {
+              // La VENTE est servie : la boucle se ferme au prochain tour.
+              if (servie > x.vendues) {
+                x.vendues = servie;
+                emettre('REMPLISSAGE', `VENTE servie : ${servie}/${x.parts} parts a ${prix}`, { slug: x.slug, servie, prix });
+              }
+            }
           }
           continue;
         }
@@ -731,6 +1209,41 @@ function etatComplet(): Record<string, unknown> {
     },
     marches: vueMarches(),
     cyclesEnVol: cycles.size,
+    // ═══ LES ALLERS-RETOURS EN COURS, avec leur latence mesuree saut par saut.
+    //
+    // 🔴 `reactionMs` est LE chiffre : du remplissage de l achat a la vente
+    // acceptee par la place. C est ce que « le plus vite possible » veut dire
+    // en pratique, et le plancher est l aller-retour reseau (~32 ms du VPS),
+    // pas notre code.
+    tours: [...tours.values()].map((x) => ({
+      slug: x.slug,
+      court: x.slug.replace('btc-updown-5m-', ''),
+      cote: x.cote,
+      etat: x.etat,
+      aBlanc: x.aBlanc,
+      parts: x.parts,
+      prixAchat: enPrix(x.centsAchat),
+      prixVente: enPrix(x.centsVente),
+      spreadCents: x.centsVente - x.centsAchat,
+      achetees: x.achetees,
+      vendues: x.vendues,
+      ventePreSignee: x.venteSignee !== null,
+      gainSiBoucle: Number((gainAllerRetourMaker(x.centsVente - x.centsAchat) * x.parts).toFixed(4)),
+      resteS: x.fin - maintenantPlace(),
+      depuisMs: Date.now() - x.tDecision,
+      // Temps passe EXPOSE : achete et pas encore revendu. C est la fenetre de
+      // risque, et elle est bornee par delaiCoupeMs.
+      exposeMs: x.tRemplissage === null || x.vendues >= x.achetees ? null : Date.now() - x.tRemplissage,
+      coupeDansMs: x.tRemplissage === null ? null : Math.max(0, reglages.delaiCoupeMs - (Date.now() - x.tRemplissage)),
+      latence: {
+        achatMs: x.latence.achatMs === null ? null : Math.round(x.latence.achatMs),
+        signatureVenteMs: x.latence.signatureVenteMs === null ? null : Number(x.latence.signatureVenteMs.toFixed(1)),
+        venteMs: x.latence.venteMs === null ? null : Math.round(x.latence.venteMs),
+        reactionMs: x.tRemplissage === null || x.tVentePosee === null ? null : x.tVentePosee - x.tRemplissage,
+      },
+      file: x.fileAchat.vue(),
+    })),
+    toursTermines: toursTermines.slice(-30).reverse(),
     termines: termines.slice(-40).reverse(),
     journal: journal.slice(-80).reverse(),
   };

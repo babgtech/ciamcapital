@@ -342,6 +342,16 @@ h1, h2 { margin: 0; font-weight: 550; letter-spacing: -0.02em; }
   <!-- ═════════════════════════════════════════════════════ le bilan -->
   <div class="tuiles" id="tuiles"></div>
 
+  <!-- ═══════════════════════════════════ les allers-retours, en direct -->
+  <section class="section" id="sectionTours" hidden>
+    <div class="section__haut">
+      <h2>Allers-retours</h2>
+      <p class="libelle">achat → vente · latence mesurée de chaque saut</p>
+    </div>
+    <div id="tours"></div>
+    <div id="toursTermines"></div>
+  </section>
+
   <!-- ════════════════════════════════════════════════════ les marches -->
   <section class="section">
     <div class="section__haut">
@@ -614,11 +624,25 @@ function peindreBilan(e) {
     nb(b.completions, 0) + ' complétion(s) prise(s) — le maker ne paie rien');
   tuile('parts engagées', nb(b.partsEnVol, 0), '', 'plafond ' + (vide(r.plafondPartsEnVol) ? TIRET : r.plafondPartsEnVol));
   tuile('cycles en vol', nb(e.cyclesEnVol, 0), '', (e.marches || []).length + ' marché(s) suivi(s)');
+  if ((e.reglages || {}).mode === 'ALLER_RETOUR') {
+    tuile('boucles fermées', nb(b.allerRetoursBoucles, 0), 'tuile__valeur--gain',
+      'acheté puis revendu, frais nuls des deux côtés');
+    // 🔴 Les coupes sont le COÛT DU RISQUE de ce mode : une position soldée en
+    // croisant parce que la vente maker n'est jamais venue.
+    tuile('coupes', nb(b.coupes, 0), Number(b.coupes) > 0 ? 'tuile__valeur--perte' : '',
+      'soldées en croisant faute de vente maker');
+  }
 }
 
 // ══════════════════════════════════════════════════════════ les reglages
 const ORDRE = [
-  ['margeMiniCents', 'Seuil de marge (cents)',
+  ['montantUsdc', 'Montant engagé ($)',
+    'Ce que tu mets par cycle. 0 = on utilise la taille en parts ci-dessous. Quand il est posé, il GAGNE : le moteur calcule parts = montant ÷ prix, arrondi vers le bas. La place refuse sous 5 parts, soit 2,50 $ à p = 0,50.'],
+  ['spreadCibleCents', 'Spread visé (cents) — aller-retour',
+    'De combien on revend plus cher qu’on a acheté. Le gain brut par part vaut exactement ce nombre, et les frais sont NULS si les deux jambes sont maker. Mais le moteur REFUSE d’ouvrir si l’écart achat/vente du carnet est plus petit : la vente se poserait au-dessus du marché, là où personne ne vient.'],
+  ['delaiCoupeMs', 'Coupe dure après achat (ms)',
+    'Passé ce délai sans que la vente soit servie, la position est soldée EN CROISANT, rentable ou pas. C’est la seule chose qui empêche un aller-retour de devenir un pari porté jusqu’à la résolution — le marché bouge de 0,44 cent par seconde.'],
+  ['margeMiniCents', 'Seuil de marge (cents) — ensembles',
     'On ne poste que si 1 − achatYES − achatNO atteint ce seuil. La marge est toujours un nombre ENTIER de cents : le tick vaut 0,01.'],
   ['decalageTicks', 'Décalage de pose (ticks)',
     '0 = on rejoint la file au meilleur achat, derrière toute la profondeur déjà présente. Négatif = on améliore le prix et on passe en tête de file, mais ça coûte 2 cents de marge par tick, un par jambe.'],
@@ -636,6 +660,16 @@ const ORDRE = [
     'Au-delà, le moteur se désarme et retire tout jusqu’au redémarrage.'],
 ];
 
+// Les deux stratégies, et leur risque dit en clair. C’est le réglage le plus
+// lourd de conséquences de toute la page : il change ce que « profit » veut
+// dire.
+const MODES = [
+  ['ENSEMBLES', 'Ensembles complets',
+    'Acheter YES ET NO en maker pour une somme sous 1,00 $. Un ensemble complet paie 1,00 $ à la résolution QUOI QU’IL ARRIVE : le gain est GARANTI dès que les deux jambes sont servies, et il n’y a aucun risque directionnel.'],
+  ['ALLER_RETOUR', 'Aller-retour (acheter puis revendre)',
+    'Acheter une jambe en maker, la revendre plus haut du spread visé. AUCUNE GARANTIE : si l’achat est servi et que la vente ne l’est pas, tu es LONG dans un marché qui bouge de 26,5 cents la minute. Seule la coupe dure borne la perte.'],
+];
+
 function peindreReglages(e) {
   $('reglagesSource').textContent = e.sourceReglages === 'fichier'
     ? 'enregistrés' + (modifieA ? ' · ' + String(modifieA).slice(0, 19).replace('T', ' ') : '')
@@ -646,6 +680,27 @@ function peindreReglages(e) {
   const bornes = bornesServeur || {};
   const grille = $('reglagesGrille');
   grille.textContent = '';
+
+  // Le MODE en premier, et sur toute la largeur : tout le reste se lit
+  // différemment selon lui.
+  const modeBoite = elt('div', 'champ');
+  modeBoite.style.gridColumn = '1 / -1';
+  modeBoite.append(elt('p', 'champ__nom', 'Stratégie'));
+  for (const [valeur, nom, aide] of MODES) {
+    const l = elt('label', 'bascule');
+    l.style.alignItems = 'flex-start';
+    const i = elt('input');
+    i.type = 'radio';
+    i.name = 'mode';
+    i.value = valeur;
+    i.checked = (r.mode || 'ENSEMBLES') === valeur;
+    i.addEventListener('input', function () { formTouche = true; });
+    const texte = elt('span');
+    texte.append(elt('strong', undefined, nom), elt('span', 'champ__aide', ' ' + aide));
+    l.append(i, texte);
+    modeBoite.append(l);
+  }
+  grille.append(modeBoite);
 
   for (const trio of ORDRE) {
     const clef = trio[0];
@@ -701,6 +756,9 @@ $('formReglages').addEventListener('submit', async function (ev) {
   const corps = {};
   for (const trio of ORDRE) corps[trio[0]] = Number(champs.get(trio[0]));
   corps.completerEnTaker = champs.get('completerEnTaker') !== null;
+  // 🔴 Le mode ne se devine pas : si aucun bouton n’est coché (ce qui ne doit
+  // pas arriver), on renvoie celui en vigueur plutôt que d’en choisir un.
+  corps.mode = champs.get('mode') || (dernierEtat && dernierEtat.reglages ? dernierEtat.reglages.mode : 'ENSEMBLES');
   // 🔴 Enregistrer des réglages ne doit PAS changer l état d armement : on
   // renvoie celui qui est en vigueur. Sans ça, enregistrer armerait ou
   // désarmerait par effet de bord.
@@ -840,6 +898,135 @@ function peindreMarches(e) {
   }
 }
 
+// ══════════════════════════════════════════════════ les allers-retours
+//
+// 🔴 Ce bloc existe pour UNE raison : montrer la latence réelle, parce qu’elle
+// ne peut pas être « presque zéro » et qu’il faut le voir plutôt que me croire.
+// Le plancher n’est pas notre code — c’est l’aller-retour réseau vers la place,
+// mesuré à 32 ms depuis le VPS. La signature, elle, coûte 2,4 ms, et c’est pour
+// ça que la vente est PRÉ-SIGNÉE avant même que l’achat soit servi.
+const ETAT_TOUR = {
+  ACHAT_POSE: ['file', 'achat posé, on attend'],
+  ACHETE: ['boiteux', 'ACHETÉ — exposé'],
+  VENTE_POSEE: ['arme', 'vente postée'],
+  BOUCLE: ['complet', 'bouclé'],
+  COUPE: ['boiteux', 'coupé'],
+  EXPIRE: ['', 'expiré'],
+};
+
+function ligneLatence(nom, ms, note) {
+  const d = elt('div', 'file__ligne');
+  d.append(elt('span', undefined, nom), elt('span', undefined, vide(ms) ? TIRET : ms + ' ms'));
+  if (note) d.append(elt('span', 'champ__aide', note));
+  return d;
+}
+
+function peindreTours(e) {
+  const section = $('sectionTours');
+  const mode = (e.reglages || {}).mode;
+  // La section n’a de sens que dans ce mode : l’afficher vide en mode
+  // ensembles ferait croire à une panne.
+  section.hidden = mode !== 'ALLER_RETOUR';
+  if (section.hidden) return;
+
+  const hote = $('tours');
+  hote.textContent = '';
+  const liste = e.tours || [];
+  if (liste.length === 0) {
+    const c = elt('div', 'carte');
+    c.append(elt('p', 'champ__aide',
+      'Aucun aller-retour en cours. Le moteur n’ouvre que si l’écart achat/vente du carnet atteint le spread visé — sinon la vente se poserait au-dessus du marché. Le journal dit chaque occasion évaluée.'));
+    hote.append(c);
+    return;
+  }
+
+  for (const t of liste) {
+    const c = elt('div', 'carte');
+    c.style.marginBottom = 'var(--g-sm)';
+
+    const haut = elt('div', 'marche__haut');
+    const genre = ETAT_TOUR[t.etat] || ['', t.etat];
+    haut.append(
+      elt('span', 'marche__nom', t.court + ' · ' + t.cote),
+      elt('span', 'pastille pastille--' + (genre[0] || 'file'), genre[1]),
+      elt('span', 'marche__reste', duree(t.resteS))
+    );
+    c.append(haut);
+
+    c.append(elt('p', 'marche__marge', '+' + cts(t.spreadCents)));
+    c.append(elt('p', 'marche__sous',
+      'acheter ' + nb(t.parts, 0) + ' @ ' + nb(t.prixAchat) + ' → revendre @ ' + nb(t.prixVente)
+      + ' = ' + usd(t.gainSiBoucle) + ' si la boucle se ferme'
+      + (t.aBlanc ? ' · À BLANC' : '')));
+
+    const prog = elt('div', 'file__ligne');
+    prog.style.marginTop = 'var(--g-sm)';
+    prog.append(
+      elt('span', undefined, 'acheté ' + nb(t.achetees, 0) + '/' + nb(t.parts, 0)),
+      elt('span', undefined, 'revendu ' + nb(t.vendues, 0) + '/' + nb(t.parts, 0))
+    );
+    c.append(prog);
+
+    // 🔴 LE TEMPS EXPOSÉ : acheté et pas encore revendu. C’est la fenêtre de
+    // risque, et le compte à rebours de la coupe.
+    if (!vide(t.exposeMs)) {
+      const ex = elt('div', 'file__ligne');
+      ex.append(
+        elt('span', undefined, 'EXPOSÉ depuis ' + Math.round(t.exposeMs) + ' ms'),
+        elt('span', undefined, vide(t.coupeDansMs) ? '' : 'coupe dans ' + Math.round(t.coupeDansMs) + ' ms')
+      );
+      c.append(ex);
+      const barre = elt('div', 'file__barre');
+      const plein = elt('div', 'file__plein');
+      const total = Number(t.exposeMs) + Number(t.coupeDansMs || 0);
+      plein.style.width = (total > 0 ? Math.min(100, (Number(t.exposeMs) / total) * 100) : 0) + '%';
+      plein.style.background = 'var(--error)';
+      barre.append(plein);
+      c.append(barre);
+    }
+
+    const lat = t.latence || {};
+    const boite = elt('div', 'file');
+    boite.append(elt('p', 'libelle', 'latence mesurée'));
+    // 🔴 À BLANC, RIEN N’EST ENVOYÉ : les temps réseau valent zéro, et un
+    // « 0 ms » affiché sans cette phrase se lirait comme une performance. La
+    // signature, elle, est faite POUR DE VRAI même à blanc — c’est un calcul
+    // local, et c’est la seule valeur de ce bloc qui veuille dire quelque chose.
+    if (t.aBlanc) {
+      boite.append(elt('p', 'champ__aide',
+        'À blanc : aucun ordre ne part, donc les temps réseau sont nuls — ce ne sont pas des performances. Seule la signature est réellement mesurée.'));
+    }
+    boite.append(ligneLatence('achat posté', lat.achatMs, t.aBlanc ? 'rien envoyé' : 'plancher réseau ~32 ms du VPS'));
+    boite.append(ligneLatence('vente pré-signée', lat.signatureVenteMs, t.ventePreSignee ? 'prête à partir' : 'déjà partie'));
+    boite.append(ligneLatence('→ RÉACTION remplissage → vente', lat.reactionMs, 'le seul chiffre qui compte'));
+    boite.append(ligneLatence('envoi de la vente', lat.venteMs, 'sans la signature, elle était déjà faite'));
+    c.append(boite);
+
+    if (t.file) c.append(peindreFile('achat', t.file));
+    hote.append(c);
+  }
+
+  // Les tours terminés : c’est là qu’on voit la latence se répéter.
+  const fin = $('toursTermines');
+  fin.textContent = '';
+  const passes = e.toursTermines || [];
+  if (passes.length === 0) return;
+  const c = elt('div', 'carte');
+  c.append(elt('p', 'libelle', passes.length + ' aller-retour(s) terminé(s)'));
+  for (const p of passes) {
+    const d = elt('div', 'file__ligne');
+    d.style.paddingTop = '4px';
+    const l = (p.latence || {});
+    d.append(
+      elt('span', undefined, p.slug.replace('btc-updown-5m-', '') + ' ' + p.cote + ' · ' + p.etat),
+      elt('span', undefined, 'acheté ' + nb(p.achetees, 0) + ' revendu ' + nb(p.vendues, 0) + ' · +' + cts(p.spreadCents)),
+      elt('span', 'champ__aide', 'réaction ' + (vide(l.reactionMs) ? TIRET : l.reactionMs + ' ms') + ' · cycle ' + (vide(p.cycleMs) ? TIRET : Math.round(p.cycleMs) + ' ms'))
+    );
+    c.append(d);
+  }
+  fin.append(c);
+}
+
 // ══════════════════════════════════════════════════════════ le journal
 const GRAVITE = {
   COMPLET: 'bien', COMPLETION: 'bien',
@@ -948,6 +1135,7 @@ function peindre(e) {
   peindreArmement(e);
   peindreBilan(e);
   peindreReglages(e);
+  peindreTours(e);
   peindreMarches(e);
 
   const f = e.flux || {};

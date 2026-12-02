@@ -266,7 +266,29 @@ export class PlaceEnFile {
         this.majEtape();
       },
       echange: (c, taille, cote) => {
-        if (c !== cents) return;
+        // 🔴 PAS SEULEMENT A NOTRE PRIX EXACT, et cette nuance decide de tout
+        // en mode a blanc.
+        //
+        // Notre ordre hypothetique n est PAS au carnet. Si on ameliore — achat
+        // a 0,50 quand le meilleur achat reel vaut 0,49 — les vendeurs
+        // continuent de frapper 0,49, et une regle en `c === cents` ne verrait
+        // JAMAIS un remplissage. Mesure du 02/12/2026 : en tete de file,
+        // 0 part devant nous, zero remplissage en 5 minutes. La simulation
+        // etait aveugle, pas le marche inactif.
+        //
+        // Or un echange a un prix que le taker a TRAVERSE nous aurait servis :
+        // pour un achat a 0,50, une vente a 0,49 signifie que le taker est
+        // descendu SOUS notre cotation — il nous aurait pris d abord. On
+        // compte donc les echanges a `c <= cents` pour un achat, `c >= cents`
+        // pour une vente. Un echange a 0,51 ne nous concerne pas : il y avait
+        // un meilleur achat que le notre.
+        //
+        // ⚠️ C EST UNE REGLE OPTIMISTE, et il faut le savoir : elle suppose
+        // que notre presence redirige le flux vers nous. Dans la realite,
+        // se poser dans l ecart invite les autres a nous sur-encherir en
+        // quelques millisecondes. Le taux de remplissage ainsi simule est donc
+        // un MAJORANT.
+        if (achat ? c > cents : c < cents) return;
         // Un achat au niveau `cents` est consomme par un taker qui VEND. Le
         // flux nomme la cote du taker : on ne retient que celle qui frappe
         // notre cote du carnet.

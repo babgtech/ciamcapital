@@ -105,12 +105,33 @@ export async function marcheALaBorne(fin: number): Promise<Marche | null> {
   };
 }
 
-/** Les `combien` prochains marches 5 minutes ouverts aux ordres. */
-export async function marchesAVenir(combien: number): Promise<Marche[]> {
+/**
+ * Les `combien` prochains marches 5 minutes ouverts aux ordres.
+ *
+ * `resteMiniS` : secondes de vie MINIMALES exigees. Defaut 0 = on prend tout ce
+ * qui accepte des ordres, meme un marche deja fini.
+ *
+ * 🔴 ET CE DEFAUT EST UN PIEGE POUR QUI VEUT TRAVAILLER. Mesure du 02/12/2026 :
+ * un marche accepte encore des ordres **296 secondes apres sa fin nominale**
+ * (la note precedente disait ~70 s, puis 102 s — c est au moins 296). Avec
+ * `combien: 2` et `resteMiniS: 0`, les deux creneaux du moteur partaient donc
+ * sur un marche FINI DEPUIS 5 MINUTES et un autre a 4 SECONDES de la fin, tous
+ * deux sous son echeance de sortie, donc tous deux ecartes a juste titre. Le
+ * moteur ne voyait jamais un marche vivant : il ne posait rien, et AUCUNE
+ * erreur ne l expliquait. C est la pire forme de panne.
+ *
+ * ⚠️ Le collecteur garde le defaut a 0, et c est voulu : il OBSERVE, et un
+ * marche en fin de vie est justement celui dont les trames valent le plus.
+ */
+export async function marchesAVenir(combien: number, resteMiniS = 0): Promise<Marche[]> {
   const maintenant = await heureDeLaPlace();
   const trouves: Marche[] = [];
-  for (let i = 0; i <= combien + 2 && trouves.length < combien; i++) {
-    const m = await marcheALaBorne(borne(maintenant, i));
+  // On balaye plus loin que `combien` : les premieres bornes sont souvent des
+  // marches morts ou mourants qu on vient d ecarter.
+  for (let i = 0; i <= combien + 6 && trouves.length < combien; i++) {
+    const fin = borne(maintenant, i);
+    if (fin - maintenant < resteMiniS) continue;
+    const m = await marcheALaBorne(fin);
     if (m?.accepteOrdres) trouves.push(m);
   }
   return trouves;

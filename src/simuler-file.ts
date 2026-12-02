@@ -196,7 +196,9 @@ function brancher(jetons: string[]): void {
 async function rafraichirMarches(): Promise<void> {
   let m: Marche[];
   try {
-    m = await marchesAVenir(MARCHES);
+    // Meme exigence que le moteur : un marche trop pres de sa fin ne peut
+    // pas porter un cycle, et le compter faussait le denominateur.
+    m = await marchesAVenir(MARCHES, ECHEANCE_S + 30);
   } catch (e) {
     L(`  decouverte en echec : ${e instanceof Error ? e.message : String(e)}`);
     return;

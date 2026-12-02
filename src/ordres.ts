@@ -2,10 +2,19 @@
 //
 // ═══ CE QUI EST MESURE (02/12/2026, sondes/sonde-signature.mjs) ═══
 //
-// 🟢 `createLimitOrder` SIGNE SANS RESEAU : 2,4 ms median a chaud, 11,7 ms sur
-//    un jeton jamais vu. Le cout a froid de 253,9 ms est PAR PROCESSUS, pas
-//    par jeton — paye une fois au demarrage, puis oublie. Il n y a donc AUCUN
-//    stock d ordres a pre-signer : on signe a la pose.
+// 🟢 `createLimitOrder` SIGNE SANS RESEAU : 2,4 ms median a chaud.
+//
+// 🔴 MAIS LE COUT A FROID EST PAR MARCHE — 164 ms sur un marche jamais vu,
+//    contre 2,5 ms sur la seconde jambe du MEME marche. Le SDK interroge
+//    `clob/markets-by-token/<id>` pour le tick et le negRisk, et met en cache
+//    par marche. D ou `chauffer()`, appele par le moteur a chaque decouverte.
+//    ⚠️ Cet en-tete a dit « par PROCESSUS » un moment : conclusion tiree en
+//    n ayant teste que la seconde jambe du meme marche, qui partage le cache.
+//
+// 🟢 Et comme signer est local, on peut PRE-SIGNER : `preSigner()` prepare un
+//    ordre et `posterSigne()` l envoie. Sur un aller-retour, la vente est donc
+//    prete AVANT que l achat ne soit servi, et il ne reste que l envoi (~32 ms
+//    du VPS) entre le remplissage et la cotation de sortie.
 //
 // 🟢 Budget d une pose depuis le VPS : 2,4 ms de signature + ~32 ms d aller-
 //    retour vers la place = ~35 ms entre la trame qui decide et l ordre pose.
@@ -34,7 +43,7 @@
 //    boucle qui s emballe peut poster des centaines d ordres a 35 ms l unite.
 //    Le plafond est ici parce que c est le seul passage obligatoire.
 
-import { createSecureClient, WalletType, OrderSide, OrderPostStatus } from '@polymarket/client';
+import { createSecureClient, WalletType, OrderSide, OrderPostStatus, type SignedOrder } from '@polymarket/client';
 import { privateKey } from '@polymarket/client/viem';
 
 /**
@@ -357,6 +366,132 @@ export class Passeur {
       L(`🔴 la prise a leve : ${msg}`);
       return { jambe, ok: false, statut: null, ordreId: null, refus: 'exception', message: msg };
     }
+  }
+
+  /**
+   * VEND des parts qu on DETIENT.
+   *
+   * 🔴 Il manquait, et son absence etait un trou reel : sans lui, une jambe
+   * seule a l echeance etait PORTEE jusqu a la resolution — la perte maximale,
+   * pas la perte coupee. Le passeur n achetait que.
+   *
+   * `maker: true`  -> `postOnly`, on se POSE a `cents` et on attend. Gratuit
+   *                   (le maker ne paie rien), mais rien ne garantit d etre
+   *                   servi. C est la jambe de sortie d un aller-retour.
+   * `maker: false` -> on CROISE vers le bas pour sortir maintenant. `cents` est
+   *                   alors un PLANCHER : on n accepte pas moins. Ca coute les
+   *                   frais takers (0,05 × p × (1 − p), soit 1,25 cent la part
+   *                   a p = 0,50). C est la COUPE.
+   *
+   * ⚠️ La place verifie le solde de parts : vendre ce qu on ne detient pas est
+   * refuse, ce n est pas une vente a decouvert.
+   */
+  async vendre(jeton: string, cents: number, parts: number, maker: boolean): Promise<Pose> {
+    const jambe: Jambe = { jeton, cents, parts };
+    if (!this.autorise()) {
+      this.compte.aBlanc += 1;
+      L(`A BLANC — aurait VENDU ${parts}@${prixDe(cents)} (${maker ? 'maker' : 'en croisant'})`);
+      return { jambe, ok: true, statut: 'a_blanc', ordreId: null, refus: null, message: null };
+    }
+    if (!this.plafondLaissePasser(1)) {
+      this.compte.bloqueesParPlafond += 1;
+      return { jambe, ok: false, statut: null, ordreId: null, refus: 'plafond_local', message: 'plafond de cadence du passeur' };
+    }
+    try {
+      const r = await this.client.placeLimitOrder(
+        maker
+          ? { assetId: jeton, price: prixDe(cents), size: parts, side: OrderSide.SELL, postOnly: true }
+          : { assetId: jeton, price: prixDe(cents), size: parts, side: OrderSide.SELL },
+      );
+      return this.lireUneReponse(r, jambe, maker ? 'VENTE maker' : 'VENTE en croisant');
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.compte.refusees += 1;
+      L(`🔴 la vente a leve : ${msg}`);
+      return { jambe, ok: false, statut: null, ordreId: null, refus: 'exception', message: msg };
+    }
+  }
+
+  /**
+   * SIGNE un ordre sans le poster, pour le tenir PRET A PARTIR.
+   *
+   * 🔴 C est la seule facon d approcher « le plus vite possible ». Signer coute
+   * 2,4 ms et poster ~32 ms depuis le VPS : en pre-signant la jambe de sortie
+   * pendant que l entree attend, on retire ces 2,4 ms du chemin critique, et
+   * surtout on retire le RISQUE qu une signature a froid (164 ms sur un marche
+   * neuf) tombe au pire moment.
+   *
+   * ⚠️ Un ordre signe porte un `salt` unique : il est a USAGE UNIQUE. Le poster
+   * deux fois ne double pas la position, la place refuse le second.
+   *
+   * ⚠️ Et son PRIX est fige a la signature. Si le carnet bouge entre-temps, il
+   * faut re-signer — c est a l appelant de le decider, pas a cette methode.
+   */
+  async preSigner(jeton: string, cents: number, parts: number, vente: boolean): Promise<{ ordre: SignedOrder; dureeMs: number } | { ordre: null; dureeMs: number; ennui: string }> {
+    const t0 = performance.now();
+    try {
+      const ordre = await this.client.createLimitOrder({
+        assetId: jeton,
+        price: prixDe(cents),
+        size: parts,
+        side: vente ? OrderSide.SELL : OrderSide.BUY,
+        postOnly: true,
+      });
+      return { ordre, dureeMs: performance.now() - t0 };
+    } catch (e) {
+      return { ordre: null, dureeMs: performance.now() - t0, ennui: e instanceof Error ? e.message : String(e) };
+    }
+  }
+
+  /**
+   * Poste un ordre DEJA SIGNE. C est le chemin le plus court qui existe vers la
+   * place : il ne reste que l aller-retour reseau.
+   */
+  async posterSigne(ordre: SignedOrder, jambe: Jambe, quoi: string): Promise<Pose & { dureeMs: number }> {
+    const t0 = performance.now();
+    if (!this.autorise()) {
+      this.compte.aBlanc += 1;
+      L(`A BLANC — aurait poste l ordre pre-signe (${quoi})`);
+      return { jambe, ok: true, statut: 'a_blanc', ordreId: null, refus: null, message: null, dureeMs: 0 };
+    }
+    if (!this.plafondLaissePasser(1)) {
+      this.compte.bloqueesParPlafond += 1;
+      return { jambe, ok: false, statut: null, ordreId: null, refus: 'plafond_local', message: 'plafond de cadence du passeur', dureeMs: performance.now() - t0 };
+    }
+    try {
+      const r = await this.client.postOrder(ordre);
+      const pose = this.lireUneReponse(r, jambe, quoi);
+      return { ...pose, dureeMs: performance.now() - t0 };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      this.compte.refusees += 1;
+      L(`🔴 l envoi de l ordre pre-signe a leve : ${msg}`);
+      return { jambe, ok: false, statut: null, ordreId: null, refus: 'exception', message: msg, dureeMs: performance.now() - t0 };
+    }
+  }
+
+  /**
+   * Lit UNE reponse de la place. Mise en commun parce que les trois chemins
+   * (prendre, vendre, posterSigne) doivent traiter `matched` de la MEME facon —
+   * et c est le genre de verification qu on oublie dans une branche sur trois.
+   */
+  private lireUneReponse(r: unknown, jambe: Jambe, quoi: string): Pose {
+    const o = (r ?? {}) as Record<string, unknown>;
+    const ok = o['ok'] === true;
+    const statut = typeof o['status'] === 'string' ? o['status'] : null;
+    if (ok) {
+      this.aPoste = true;
+      this.compte.posees += 1;
+    } else this.compte.refusees += 1;
+    L(`${ok ? quoi : `🔴 ${quoi} refusee`} ${jambe.parts}@${prixDe(jambe.cents)} — ${String(statut ?? o['code'] ?? '?')}`);
+    return {
+      jambe,
+      ok,
+      statut,
+      ordreId: typeof o['orderId'] === 'string' ? o['orderId'] : null,
+      refus: !ok && typeof o['code'] === 'string' ? o['code'] : null,
+      message: !ok && typeof o['message'] === 'string' ? o['message'] : null,
+    };
   }
 
   /**

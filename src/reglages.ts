@@ -21,7 +21,59 @@ import { dirname } from 'node:path';
 /** Ou vit le fichier. L API l ecrit ; le moteur ne fait que le lire. */
 export const CHEMIN_REGLAGES = process.env.CHEMIN_REGLAGES ?? '/app/reglages/reglages.json';
 
+/**
+ * Les deux strategies, et elles n ont PAS le meme risque. Le mode est un champ
+ * a part entiere pour qu on ne puisse pas glisser de l une a l autre sans le
+ * savoir.
+ *
+ * `ENSEMBLES`    — acheter YES ET NO en maker pour une somme < 1,00 $. Un
+ *                  ensemble complet paie 1,00 $ a la resolution QUOI QU IL
+ *                  ARRIVE : aucun risque directionnel. Le gain est GARANTI des
+ *                  que les deux jambes sont servies.
+ *
+ * `ALLER_RETOUR` — acheter une jambe en maker, puis la REVENDRE `spreadCible`
+ *                  plus haut, en maker aussi. 🔴 AUCUNE GARANTIE : si l achat
+ *                  est servi et que la vente ne l est pas, on est LONG dans un
+ *                  marche qui bouge de 26,5 cents la minute. C est du market
+ *                  making classique, avec son risque de stock. La seule chose
+ *                  qui borne la perte est `delaiCoupeMs`.
+ */
+export type Mode = 'ENSEMBLES' | 'ALLER_RETOUR';
+export const MODES: readonly Mode[] = ['ENSEMBLES', 'ALLER_RETOUR'];
+
 export type Reglages = {
+  /** Voir `Mode`. Les deux strategies n ont pas le meme risque. */
+  mode: Mode;
+  /**
+   * LA TAILLE EN DOLLARS. `0` = on s en remet a `taillePartsParJambe`.
+   *
+   * Quand il est > 0 il GAGNE : le moteur calcule `parts = montant / prix`.
+   * Deux facons d exprimer la taille se contrediraient, donc l une l emporte,
+   * et la page affiche les parts qui en decoulent pour qu il n y ait pas de
+   * surprise.
+   *
+   * 🔴 La place refuse sous 5 parts : a p = 0,50 il faut donc au moins 2,50 $.
+   * Un montant trop petit pour le prix du moment fait REFUSER le cycle, avec
+   * la raison dite dans le journal — il ne pose pas « au plus proche ».
+   */
+  montantUsdc: number;
+  /**
+   * LE SPREAD VISE D UN ALLER-RETOUR, en cents : de combien on revend plus cher
+   * qu on a achete. Le gain brut par part vaut exactement ce nombre, et les
+   * frais sont NULS si les deux jambes sont maker.
+   *
+   * ⚠️ Mais il faut que ce prix de sortie reste ATTEIGNABLE : revendre 5 cents
+   * plus haut dans un carnet dont l ecart achat/vente vaut 1 cent revient a se
+   * poser 4 cents au-dessus du marche, ou personne ne vient.
+   */
+  spreadCibleCents: number;
+  /**
+   * 🔴 LA COUPE DURE, en millisecondes apres le remplissage de l achat. Au-dela,
+   * la position est soldee EN CROISANT (frais takers), rentable ou pas. C est
+   * la seule chose qui empeche un aller-retour de devenir un pari directionnel
+   * porte jusqu a la resolution.
+   */
+  delaiCoupeMs: number;
   /**
    * LE SPREAD D ENTREE. On ne poste la paire que si la marge maker du moment
    * `1 − meilleurAchatYES − meilleurAchatNO` atteint ce seuil, en cents.
@@ -78,6 +130,11 @@ export type ReglagesEcrits = Reglages & { version: 1; modifieA: string };
  * est illisible : il doit donc etre inoffensif, pas « raisonnable ».
  */
 export const DEFAUTS: Reglages = {
+  // Le mode sans risque directionnel par defaut.
+  mode: 'ENSEMBLES',
+  montantUsdc: 0,
+  spreadCibleCents: 2,
+  delaiCoupeMs: 10_000,
   margeMiniCents: 2,
   decalageTicks: 0,
   taillePartsParJambe: 5,
@@ -104,6 +161,9 @@ type Borne = {
  * tatonner la personne devant l ecran.
  */
 export const BORNES: Record<string, Borne> = {
+  montantUsdc: { min: 0, max: 1_000, entier: false, pourquoi: '0 = on utilise la taille en parts ; sinon le moteur calcule parts = montant / prix, et la place refuse sous 5 parts (2,50 $ a p = 0,50)' },
+  spreadCibleCents: { min: 1, max: 50, entier: true, pourquoi: 'de combien on revend plus cher, en cents entiers (le tick vaut 0,01) ; au-dela de l ecart du carnet on se pose la ou personne ne vient' },
+  delaiCoupeMs: { min: 500, max: 120_000, entier: true, pourquoi: 'la coupe doit arriver AVANT que le marche ait bouge : 26,5 cents la minute mesure, soit 0,44 cent par seconde' },
   margeMiniCents: { min: 1, max: 50, entier: true, pourquoi: 'la marge est un nombre entier de cents (tick = 0,01) ; sous 1 cent il n y a rien a prendre' },
   // 🔴 Le NEGATIF est autorise, et c est le levier central. Positif = on pose
   // sous le meilleur achat : marge plus large, servi plus rarement. Negatif =
@@ -175,19 +235,48 @@ export function valider(brut: unknown): Verdict {
     sortie[clef] = v;
   }
 
+  // 🔴 LE MODE est le seul champ qui n est ni nombre ni booleen, et le seul
+  // dont une valeur inconnue changerait la STRATEGIE. On l accepte donc par
+  // liste blanche, jamais par transtypage : un `mode: "autre"` qui passerait
+  // ferait tomber le moteur dans une branche par defaut sans que personne
+  // n ait choisi laquelle.
+  {
+    const v = o['mode'];
+    if (typeof v !== 'string' || !MODES.includes(v as Mode)) {
+      refus.push(`mode : attendu l une de ${MODES.join(' | ')}, recu ${JSON.stringify(v)}`);
+    } else {
+      sortie.mode = v as Mode;
+    }
+  }
+
   // ---------------------------------------------------- coherences croisees
   //
   // Chaque champ peut etre valide seul et l ensemble incoherent. Ces regles
   // sont celles qui, prises a l envers, feraient perdre de l argent en silence.
 
-  if (sortie.plafondPartsEnVol < sortie.taillePartsParJambe * 2) {
+  // 🔴 Le plafond depend du MODE : un ensemble complet engage DEUX jambes,
+  // un aller-retour une seule. Exiger deux jambes en aller-retour bloquerait
+  // des reglages parfaitement valides.
+  const jambesParCycle = sortie.mode === 'ENSEMBLES' ? 2 : 1;
+  const exige = sortie.taillePartsParJambe * jambesParCycle;
+  if (sortie.montantUsdc === 0 && sortie.plafondPartsEnVol < exige) {
     refus.push(
-      `plafondPartsEnVol (${sortie.plafondPartsEnVol}) doit valoir au moins DEUX jambes ` +
-        `(${sortie.taillePartsParJambe * 2}) : un ensemble complet en demande deux, sinon rien ne peut s ouvrir`,
+      `plafondPartsEnVol (${sortie.plafondPartsEnVol}) doit valoir au moins ${jambesParCycle} jambe(s) ` +
+        `soit ${exige} parts en mode ${sortie.mode}, sinon rien ne peut s ouvrir`,
     );
   }
   if (!sortie.completerEnTaker && sortie.margeCompletionCents > 0) {
     refus.push('margeCompletionCents ne veut rien dire quand completerEnTaker est false : le mettre a 0');
+  }
+
+  // ⚠️ En aller-retour, la coupe doit pouvoir arriver AVANT la fin du marche.
+  // Si le delai depasse l echeance, c est l echeance qui soldera — et le
+  // reglage affiche mentirait sur ce qui va se passer.
+  if (sortie.mode === 'ALLER_RETOUR' && sortie.delaiCoupeMs / 1000 > sortie.echeanceSortieS) {
+    refus.push(
+      `delaiCoupeMs (${sortie.delaiCoupeMs} ms) depasse echeanceSortieS (${sortie.echeanceSortieS} s) : ` +
+        `c est l echeance qui couperait, et ce reglage-ci n aurait aucun effet`,
+    );
   }
 
   return refus.length ? { ok: false, refus } : { ok: true, reglages: sortie };
@@ -278,3 +367,38 @@ export function gainNetCompletionTaker(prixPaye: number, prixOppose: number): nu
 export function perteSortieTaker(prixPaye: number, meilleurAchat: number): number {
   return prixPaye - meilleurAchat + fraisTakerParPart(meilleurAchat);
 }
+
+/**
+ * Combien de parts pour un montant donne, a un prix donne.
+ *
+ * 🔴 On tronque VERS LE BAS : arrondir au-dessus ferait depenser plus que le
+ * montant demande, et « je mets 10 $ » doit vouloir dire au plus 10 $.
+ *
+ * Rend `null` si le montant ne suffit pas aux 5 parts minimales de la place —
+ * l appelant doit alors REFUSER et le dire, pas poser « au plus proche ».
+ */
+export function partsPourMontant(montantUsdc: number, prix: number, tailleMini = 5): number | null {
+  if (!(montantUsdc > 0) || !(prix > 0)) return null;
+  const parts = Math.floor(montantUsdc / prix);
+  return parts >= tailleMini ? parts : null;
+}
+
+/**
+ * Le gain brut d un aller-retour entierement maker, par part : exactement le
+ * spread. Les frais sont NULS des deux cotes (« Makers are never charged fees »,
+ * doc officielle, verifie le 01/12/2026).
+ *
+ * ⚠️ C est un gain BRUT au sens ou il suppose les DEUX jambes servies. La
+ * probabilite de la seconde est precisement ce que rien ne garantit.
+ */
+export function gainAllerRetourMaker(spreadCents: number): number {
+  return spreadCents / 100;
+}
+
+/**
+ * Ce que coute une sortie EN CROISANT depuis un achat a `prixPaye`, par part,
+ * quand le meilleur achat du moment vaut `meilleurAchat`. Positif = on perd.
+ * C est la formule de la COUPE d un aller-retour — la meme que
+ * `perteSortieTaker`, nommee pour ce que le moteur en fait.
+ */
+export const coutCoupeAllerRetour = perteSortieTaker;

@@ -38,6 +38,49 @@ Conséquences directes :
 - 1 $ par cycle demande ~100 paires, au-dessus de la médiane du haut de carnet (72) : il
   faudra **plusieurs marchés simultanés** (3 à 4 sont toujours ouverts) ou les fenêtres larges.
 
+## 🔴 LA LATENCE N'EST PAS LE GOULOT. LA PLACE DANS LA FILE L'EST.
+
+Demande du 2 décembre : « acheter et revendre le plus rapidement possible, en moins d'une
+milliseconde, une latence à presque zéro ». Voici ce que la mesure dit, et c'est l'inverse de
+l'intuition.
+
+**Le plancher n'est pas notre code.** Signer coûte **2,4 ms** (local). L'aller-retour réseau vers
+la place coûte **~32 ms depuis le VPS**. « Moins d'une milliseconde » n'est donc pas atteignable,
+par aucun code. Ce qui l'est : réagir en ~32 ms, et la vente est **pré-signée** dès que l'achat
+est posé pour qu'il ne reste plus que l'envoi (mesuré en marche : 1,9 à 3,1 ms de signature).
+
+**Mais la vitesse ne sert à rien ici, et c'est le point.** Mesuré le 2 décembre sur un marché
+réel, en mode aller-retour, montant 10 $ :
+
+| | |
+|---|---|
+| achat posé au meilleur achat (`decalageTicks: 0`) | **634 parts devant nos 19** |
+| sur l'autre marché, même instant | **906 parts devant nos 20** |
+
+🔴 **À 0 ms on serait toujours 634 parts derrière.** La priorité est prix-puis-temps : aucune
+vitesse d'exécution ne fait remonter dans une file — **seul le prix le fait**. Le bot ne perd pas
+une course, il est au bout d'une queue.
+
+**Et sur ces marchés, il n'y a pas de place pour améliorer.** Relevé des quatre jambes au même
+instant : `0,49 / 0,50`, `0,50 / 0,51`, `0,50 / 0,51`, `0,49 / 0,50` — **un cent d'écart partout**.
+Améliorer l'achat d'un cent, c'est devenir la meilleure vente, donc **croiser** : `postOnly` le
+refuse, et à juste titre. Il n'existe donc, sur un carnet à un tick d'écart, **aucune position
+maker qui ne soit pas le fond d'une file de 600 parts**. La seule entrée est d'être taker — ce qui
+coûte 1,25 cent la part et détruit un spread de 1 cent.
+
+🟢 **Ce qui marche, quand le carnet le permet** : sur un écart de 2 cents, `decalageTicks: -1`
+place l'achat **en tête de file** (mesuré : `EN TETE DE FILE`, 0 part devant nous) et la vente au
+niveau de la meilleure vente. C'est la seule configuration qui peut être servie, et le moteur la
+trouve tout seul — il refuse d'ouvrir quand l'écart ne la permet pas, au lieu de poser une vente
+au-dessus du marché où personne ne viendra.
+
+⚠️ **Et le mode à blanc a une limite qu'il faut connaître** : notre ordre n'est pas vraiment au
+carnet, donc en améliorant, les vendeurs continuent de frapper l'ancien meilleur achat. Une règle
+de remplissage en « prix exact » ne verrait jamais rien (mesuré : 0 remplissage en 5 minutes en
+tête de file). `PlaceEnFile` compte donc les échanges que le taker aurait **traversés** —
+règle **optimiste**, qui suppose que notre présence redirige le flux vers nous. En vrai, se poser
+dans l'écart invite les autres à nous sur-enchérir en quelques millisecondes.
+
 ## Le risque, nommé
 
 🔴 **Le risque de jambe.** Les deux achats sont postés ; un seul est servi. On se retrouve nu
